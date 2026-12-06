@@ -107,9 +107,12 @@ def para_text(p, rid2target, split_br=False):
 
 
 def para_font_sizes(p):
-    """Return list of explicit half-point font sizes (<w:sz w:val='...'/>) in a paragraph."""
+    """Return list of explicit half-point font sizes (<w:sz w:val='...'/>) in non-whitespace runs of a paragraph."""
     sizes = []
     for r in p.findall(f".//{{{NS['w']}}}r"):
+        r_txt = "".join(t.text or "" for t in r.findall(f".//{{{NS['w']}}}t")).strip()
+        if not r_txt:
+            continue
         rpr = r.find(f"{{{NS['w']}}}rPr")
         if rpr is not None:
             sz = rpr.find(f"{{{NS['w']}}}sz")

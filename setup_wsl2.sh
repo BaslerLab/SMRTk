@@ -111,7 +111,9 @@ get_user_home() {
     if [ "$u" = "root" ]; then
         echo "/root"
     else
-        eval echo "~$u"
+        local passwd_home
+        passwd_home="$(getent passwd "$u" 2>/dev/null | cut -d: -f6)"
+        echo "${passwd_home:-/home/$u}"
     fi
 }
 
@@ -122,7 +124,7 @@ prompt_input() {
     local default_ans="$2"
     local var_name="$3"
     if [ "$AUTO_CONFIRM" = true ]; then
-        eval "$var_name=\"\$default_ans\""
+        printf -v "$var_name" '%s' "$default_ans"
         return 0
     fi
     local answer=""
@@ -132,7 +134,27 @@ prompt_input() {
         read -r -p "$prompt_msg [$default_ans]: " answer < /dev/tty
     fi
     answer="${answer:-$default_ans}"
-    eval "$var_name=\"\$answer\""
+    printf -v "$var_name" '%s' "$answer"
+}
+
+prompt_secret() {
+    local prompt_msg="$1"
+    local default_ans="$2"
+    local var_name="$3"
+    if [ "$AUTO_CONFIRM" = true ]; then
+        printf -v "$var_name" '%s' "$default_ans"
+        return 0
+    fi
+    local answer=""
+    if [ -t 0 ]; then
+        read -rs -p "$prompt_msg [press Enter for default]: " answer
+        echo ""
+    elif [ -r /dev/tty ]; then
+        read -rs -p "$prompt_msg [press Enter for default]: " answer < /dev/tty
+        echo ""
+    fi
+    answer="${answer:-$default_ans}"
+    printf -v "$var_name" '%s' "$answer"
 }
 
 prompt_yn() {
@@ -323,7 +345,7 @@ run_phase1_system() {
         if ! command -v nvidia-ctk &>/dev/null; then
             mkdir -p /etc/apt/keyrings
             curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /etc/apt/keyrings/nvidia-container-toolkit-keyring.gpg --yes
-            curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
+            curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
                 sed 's#deb https://#deb [signed-by=/etc/apt/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
                 tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
             apt-get update -y
@@ -390,6 +412,7 @@ run_phase1_system() {
                 cp /etc/wsl.conf "/etc/wsl.conf.bak.$(date +%Y%m%d%H%M%S)"
             fi
             if grep -q "^\[boot\]" /etc/wsl.conf 2>/dev/null; then
+                sed -i '/^[[:space:]]*systemd[[:space:]]*=/d' /etc/wsl.conf
                 sed -i '/^\[boot\]/a systemd=true' /etc/wsl.conf
             else
                 cat <<'EOF' >> /etc/wsl.conf
@@ -475,11 +498,13 @@ run_phase2_user() {
 
     if [ "$EUID" -eq 0 ]; then
         log_warn "Phase 2 is running as root. It is recommended to run user setup as '${TARGET_USER}'."
-        if [ "$AUTO_CONFIRM" != true ]; then
-            if prompt_yn "Switch to user '${TARGET_USER}' to complete setup?" "Y"; then
-                su - "${TARGET_USER}" -c "bash '$SCRIPT_DIR/setup_wsl2.sh' --user-only --user '${TARGET_USER}'"
-                return
+        if [ "$AUTO_CONFIRM" = true ] || prompt_yn "Switch to user '${TARGET_USER}' to complete setup?" "Y"; then
+            local -a HANDOFF_ARGS=("$SCRIPT_DIR/setup_wsl2.sh" --user-only --user "${TARGET_USER}")
+            if [ "$AUTO_CONFIRM" = true ]; then
+                HANDOFF_ARGS+=("-y")
             fi
+            sudo -H -u "${TARGET_USER}" -- bash "${HANDOFF_ARGS[@]}"
+            return
         fi
     fi
 
@@ -508,6 +533,7 @@ run_phase2_user() {
         log_done "Added Pixi to ~/.bashrc PATH."
     fi
     export PATH="$USER_HOME/.pixi/bin:$PATH"
+    PIXI_BIN="$(command -v pixi 2>/dev/null || echo "$USER_HOME/.pixi/bin/pixi")"
 
     # 2. Install workspace dependencies
     log_step "Installing SMRTk workspace dependencies with Pixi..."
@@ -550,6 +576,14 @@ EOF
     log_step "Configuring Default LLM Endpoint (Out-of-the-Box Setup)..."
     echo -e "Configure your primary LLM endpoint so the framework is fully functional out of the box."
 
+    local ENV_SECRETS_FILE="$USER_HOME/.smrtk_llm.env"
+    if [ -f "$ENV_SECRETS_FILE" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "$ENV_SECRETS_FILE" 2>/dev/null || true
+        set +a
+    fi
+
     local llm_name="claude-haiku-5.5"
     local llm_base_url="https://openrouter.ai/api/v1"
     local llm_api_key=""
@@ -573,7 +607,7 @@ EOF
         echo -e "  [3] ${CYAN}Direct Google Gemini${RESET} (generativelanguage.googleapis.com)"
         echo -e "      Default: Gemini 3.8 Flash ('gemini/gemini-3.8-flash')"
         echo -e "  [4] ${CYAN}Local Ollama / vLLM${RESET} (Self-hosted on localhost)"
-        echo -e "      Default: Qwen 2.5 ('ollama/qwen2.5:latest' on http://localhost:11434/v1)"
+        echo -e "      Default: Qwen 2.5 ('ollama/qwen2.5:latest' on http://localhost:11434)"
         echo -e "  [5] ${CYAN}Custom Endpoint${RESET} (Custom OpenAI-compatible base URL / model)"
         echo ""
         prompt_input "Select provider [1-5]" "1" provider_choice
@@ -587,7 +621,7 @@ EOF
                 echo -e "${BOLD}Configuring OpenRouter:${RESET}"
                 prompt_input "  [1/3] Overseer Model Alias" "claude-haiku-5.5" llm_name
                 prompt_input "  [2/3] OpenRouter Upstream Model" "openrouter/anthropic/claude-haiku-5.5" llm_model
-                prompt_input "  [3/3] OpenRouter API Key (sk-or-v1-...)" "${OPENROUTER_API_KEY:-sk-or-v1-placeholder}" llm_api_key
+                prompt_secret "  [3/3] OpenRouter API Key (sk-or-v1-...)" "${OPENROUTER_API_KEY:-sk-or-v1-placeholder}" llm_api_key
                 ;;
             2)
                 llm_name="gpt-6-luna"
@@ -597,7 +631,7 @@ EOF
                 echo -e "${BOLD}Configuring Direct OpenAI:${RESET}"
                 prompt_input "  [1/3] Overseer Model Alias" "gpt-6-luna" llm_name
                 prompt_input "  [2/3] Upstream Model" "openai/gpt-6-luna" llm_model
-                prompt_input "  [3/3] OpenAI API Key (sk-...)" "${OPENAI_API_KEY:-sk-placeholder}" llm_api_key
+                prompt_secret "  [3/3] OpenAI API Key (sk-...)" "${OPENAI_API_KEY:-sk-placeholder}" llm_api_key
                 ;;
             3)
                 llm_name="gemini-3.8-flash"
@@ -607,17 +641,17 @@ EOF
                 echo -e "${BOLD}Configuring Direct Google Gemini:${RESET}"
                 prompt_input "  [1/3] Overseer Model Alias" "gemini-3.8-flash" llm_name
                 prompt_input "  [2/3] Upstream Model" "gemini/gemini-3.8-flash" llm_model
-                prompt_input "  [3/3] Gemini API Key" "${GEMINI_API_KEY:-AIzaSy-placeholder}" llm_api_key
+                prompt_secret "  [3/3] Gemini API Key" "${GEMINI_API_KEY:-AIzaSy-placeholder}" llm_api_key
                 ;;
             4)
                 llm_name="qwen2.5"
-                llm_base_url="http://localhost:11434/v1"
+                llm_base_url="http://localhost:11434"
                 llm_api_key="local-key"
                 llm_model="ollama/qwen2.5:latest"
                 echo ""
                 echo -e "${BOLD}Configuring Local Ollama / vLLM:${RESET}"
                 prompt_input "  [1/4] Overseer Model Alias" "qwen2.5" llm_name
-                prompt_input "  [2/4] Base URL" "http://localhost:11434/v1" llm_base_url
+                prompt_input "  [2/4] Base URL" "http://localhost:11434" llm_base_url
                 prompt_input "  [3/4] API Key (dummy value for local)" "local-key" llm_api_key
                 prompt_input "  [4/4] Upstream Model" "ollama/qwen2.5:latest" llm_model
                 ;;
@@ -630,28 +664,36 @@ EOF
                 echo -e "${BOLD}Configuring Custom LLM Endpoint:${RESET}"
                 prompt_input "  [1/4] Overseer Model Alias" "default-llm" llm_name
                 prompt_input "  [2/4] Base URL" "http://localhost:11434/v1" llm_base_url
-                prompt_input "  [3/4] API Key" "local-key" llm_api_key
+                prompt_secret "  [3/4] API Key" "local-key" llm_api_key
                 prompt_input "  [4/4] Upstream Model (with provider prefix)" "openai/qwen3.8" llm_model
                 ;;
         esac
         echo ""
     else
-        # Unattended / non-interactive defaults: check environment variables
-        if [ -n "$OPENROUTER_API_KEY" ]; then
+        # Unattended / non-interactive defaults: preserve existing valid credentials first, then env vars
+        if [ -n "${DEFAULT_LLM_API_KEY:-}" ] && [[ "${DEFAULT_LLM_API_KEY}" != *-placeholder ]] && [ -n "${DEFAULT_LLM_MODEL:-}" ]; then
+            llm_name="${DEFAULT_LLM_NAME:-claude-haiku-5.5}"
+            llm_base_url="${DEFAULT_LLM_BASE_URL:-https://openrouter.ai/api/v1}"
+            llm_api_key="${DEFAULT_LLM_API_KEY}"
+            llm_model="${DEFAULT_LLM_MODEL}"
+            provider_choice=""
+        elif [ -n "${OPENROUTER_API_KEY:-}" ] && [[ "${OPENROUTER_API_KEY}" != *-placeholder ]]; then
             llm_name="claude-haiku-5.5"
             llm_base_url="https://openrouter.ai/api/v1"
             llm_api_key="$OPENROUTER_API_KEY"
             llm_model="openrouter/anthropic/claude-haiku-5.5"
-        elif [ -n "$OPENAI_API_KEY" ]; then
+        elif [ -n "${OPENAI_API_KEY:-}" ] && [[ "${OPENAI_API_KEY}" != *-placeholder ]]; then
             llm_name="gpt-6-luna"
             llm_base_url="https://api.openai.com/v1"
             llm_api_key="$OPENAI_API_KEY"
             llm_model="openai/gpt-6-luna"
-        elif [ -n "$GEMINI_API_KEY" ]; then
+            provider_choice="2"
+        elif [ -n "${GEMINI_API_KEY:-}" ] && [[ "${GEMINI_API_KEY}" != *-placeholder ]]; then
             llm_name="gemini-3.8-flash"
             llm_base_url="https://generativelanguage.googleapis.com/v1beta"
             llm_api_key="$GEMINI_API_KEY"
             llm_model="gemini/gemini-3.8-flash"
+            provider_choice="3"
         else
             llm_name="claude-haiku-5.5"
             llm_base_url="https://openrouter.ai/api/v1"
@@ -674,6 +716,10 @@ EOF
         # Default to 'openai/' prefix for OpenAI-compatible endpoints
         litellm_upstream_model="openai/${litellm_upstream_model}"
     fi
+    if [[ "$litellm_upstream_model" == ollama/* || "$litellm_upstream_model" == ollama_chat/* ]]; then
+        llm_base_url="${llm_base_url%/}"
+        llm_base_url="${llm_base_url%/v1}"
+    fi
 
     # Create/update LiteLLM config.yaml
     local write_yaml=true
@@ -689,13 +735,18 @@ EOF
     fi
 
     if [ "$write_yaml" = true ]; then
+        local yaml_clean_model="${clean_model_name//\\/\\\\}"
+        yaml_clean_model="${yaml_clean_model//\"/\\\"}"
+        local yaml_upstream_model="${litellm_upstream_model//\\/\\\\}"
+        yaml_upstream_model="${yaml_upstream_model//\"/\\\"}"
+
         local default_alias_block=""
         if [ "$clean_model_name" != "default-llm" ]; then
             default_alias_block=$(cat <<EOF
 
-  - model_name: default-llm
+  - model_name: "default-llm"
     litellm_params:
-      model: ${litellm_upstream_model}
+      model: "${yaml_upstream_model}"
       api_base: os.environ/DEFAULT_LLM_BASE_URL
       api_key: os.environ/DEFAULT_LLM_API_KEY
 EOF
@@ -712,12 +763,12 @@ litellm_settings:
 
 model_list:
   # ============================================================================
-  # [1] Active Default Model (Credentials safely stored in ~/.bashrc environment)
+  # [1] Active Default Model (Credentials safely stored in ~/.smrtk_llm.env)
   # ============================================================================
-  - model_name: ${clean_model_name}
+  - model_name: "${yaml_clean_model}"
     litellm_params:
-      model: ${litellm_upstream_model}
-      # LiteLLM automatically pulls these from your ~/.bashrc exports!
+      model: "${yaml_upstream_model}"
+      # LiteLLM automatically pulls these from ~/.smrtk_llm.env!
       api_base: os.environ/DEFAULT_LLM_BASE_URL
       api_key: os.environ/DEFAULT_LLM_API_KEY${default_alias_block}
 
@@ -729,12 +780,18 @@ model_list:
     litellm_params:
       model: "openrouter/*"
       api_key: os.environ/OPENROUTER_API_KEY
+EOF
+        if [ "$clean_model_name" != "claude-haiku-5.5" ]; then
+            cat <<'EOF' >> config.yaml
 
   # Example curated alias for latest Claude Haiku via OpenRouter:
   - model_name: "claude-haiku-5.5"
     litellm_params:
       model: "openrouter/anthropic/claude-haiku-5.5"
       api_key: os.environ/OPENROUTER_API_KEY
+EOF
+        fi
+        cat <<'EOF' >> config.yaml
 
   # ============================================================================
   # [3] Google Gemini Direct (Google models directly via GEMINI_API_KEY)
@@ -743,12 +800,18 @@ model_list:
     litellm_params:
       model: "gemini/*"
       api_key: os.environ/GEMINI_API_KEY
+EOF
+        if [ "$clean_model_name" != "gemini-3.8-flash" ]; then
+            cat <<'EOF' >> config.yaml
 
   # Example curated alias for latest Google Flash direct:
   - model_name: "gemini-3.8-flash"
     litellm_params:
       model: "gemini/gemini-3.8-flash"
       api_key: os.environ/GEMINI_API_KEY
+EOF
+        fi
+        cat <<'EOF' >> config.yaml
 
   # ============================================================================
   # [4] OpenAI Direct (OpenAI models directly via OPENAI_API_KEY)
@@ -757,6 +820,9 @@ model_list:
     litellm_params:
       model: "openai/*"
       api_key: os.environ/OPENAI_API_KEY
+EOF
+        if [ "$clean_model_name" != "gpt-6-luna" ]; then
+            cat <<'EOF' >> config.yaml
 
   # Example curated alias for OpenAI's latest cost-efficient model:
   - model_name: "gpt-6-luna"
@@ -764,58 +830,73 @@ model_list:
       model: "openai/gpt-6-luna"
       api_key: os.environ/OPENAI_API_KEY
 EOF
+        fi
         log_done "Generated $PROXY_DIR/config.yaml with default model '${clean_model_name}' (upstream: '${litellm_upstream_model}')."
     fi
 
-    # Export LLM environment variables in ~/.bashrc
-    if [ -f "$USER_HOME/.bashrc" ]; then
-        sed -i '/# SMRTK DEFAULT LLM CONFIGURATION/,/export DEFAULT_LLM_MODEL=/d' "$USER_HOME/.bashrc" 2>/dev/null || true
-        cat <<EOF >> "$USER_HOME/.bashrc"
-
-# ==========================================
-# SMRTK DEFAULT LLM CONFIGURATION
-# ==========================================
-export DEFAULT_LLM_NAME="${clean_model_name}"
-export DEFAULT_LLM_BASE_URL="${llm_base_url}"
-export DEFAULT_LLM_API_KEY="${llm_api_key}"
-export DEFAULT_LLM_MODEL="${litellm_upstream_model}"
-EOF
+    # Export LLM environment variables in a restricted 0600 ~/.smrtk_llm.env file sourced by ~/.bashrc
+    # Preserve existing non-placeholder provider keys unless explicitly replaced with a real key.
+    local out_openrouter_key="${OPENROUTER_API_KEY:-}"
+    local out_openai_key="${OPENAI_API_KEY:-}"
+    local out_gemini_key="${GEMINI_API_KEY:-}"
+    if [[ "$llm_api_key" != *-placeholder ]]; then
+        if [[ "$litellm_upstream_model" == openrouter/* ]] || [ "${provider_choice:-}" = "1" ]; then
+            out_openrouter_key="${llm_api_key}"
+        fi
+        if [[ "$litellm_upstream_model" == openai/* ]] || [ "${provider_choice:-}" = "2" ]; then
+            out_openai_key="${llm_api_key}"
+        fi
+        if [[ "$litellm_upstream_model" == gemini/* ]] || [ "${provider_choice:-}" = "3" ]; then
+            out_gemini_key="${llm_api_key}"
+        fi
+    else
+        [ -z "$out_openrouter_key" ] && [ "${provider_choice:-}" = "1" ] && out_openrouter_key="${llm_api_key}"
+        [ -z "$out_openai_key" ] && [ "${provider_choice:-}" = "2" ] && out_openai_key="${llm_api_key}"
+        [ -z "$out_gemini_key" ] && [ "${provider_choice:-}" = "3" ] && out_gemini_key="${llm_api_key}"
+    fi
+    if [ "$write_yaml" = true ] || [ ! -f "$ENV_SECRETS_FILE" ]; then
+        (
+            umask 077
+            {
+                printf '# SMRTK DEFAULT LLM CONFIGURATION (chmod 600)\n'
+                printf 'export DEFAULT_LLM_NAME=%q\n' "${clean_model_name}"
+                printf 'export DEFAULT_LLM_BASE_URL=%q\n' "${llm_base_url}"
+                printf 'export DEFAULT_LLM_API_KEY=%q\n' "${llm_api_key}"
+                printf 'export DEFAULT_LLM_MODEL=%q\n' "${litellm_upstream_model}"
+                printf 'export OPENROUTER_API_KEY=%q\n' "${out_openrouter_key}"
+                printf 'export OPENAI_API_KEY=%q\n' "${out_openai_key}"
+                printf 'export GEMINI_API_KEY=%q\n' "${out_gemini_key}"
+            } > "$ENV_SECRETS_FILE"
+            chmod 600 "$ENV_SECRETS_FILE"
+        )
         export DEFAULT_LLM_NAME="${clean_model_name}"
         export DEFAULT_LLM_BASE_URL="${llm_base_url}"
         export DEFAULT_LLM_API_KEY="${llm_api_key}"
         export DEFAULT_LLM_MODEL="${litellm_upstream_model}"
-
-        # Export provider keys if configured or provide safe defaults
-        if [[ "$litellm_upstream_model" == openrouter/* ]] || [ "$provider_choice" = "1" ]; then
-            sed -i '/export OPENROUTER_API_KEY=/d' "$USER_HOME/.bashrc" 2>/dev/null || true
-            echo "export OPENROUTER_API_KEY=\"${llm_api_key}\"" >> "$USER_HOME/.bashrc"
-            export OPENROUTER_API_KEY="${llm_api_key}"
-        fi
-        if [[ "$litellm_upstream_model" == openai/* ]] || [ "$provider_choice" = "2" ]; then
-            sed -i '/export OPENAI_API_KEY=/d' "$USER_HOME/.bashrc" 2>/dev/null || true
-            echo "export OPENAI_API_KEY=\"${llm_api_key}\"" >> "$USER_HOME/.bashrc"
-            export OPENAI_API_KEY="${llm_api_key}"
-        fi
-        if [[ "$litellm_upstream_model" == gemini/* ]] || [ "$provider_choice" = "3" ]; then
-            sed -i '/export GEMINI_API_KEY=/d' "$USER_HOME/.bashrc" 2>/dev/null || true
-            echo "export GEMINI_API_KEY=\"${llm_api_key}\"" >> "$USER_HOME/.bashrc"
-            export GEMINI_API_KEY="${llm_api_key}"
-        fi
-
-        # Ensure safe fallback exports so LiteLLM proxy starts without missing env var errors
-        grep -q "OPENROUTER_API_KEY" "$USER_HOME/.bashrc" || echo 'export OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-}"' >> "$USER_HOME/.bashrc"
-        grep -q "GEMINI_API_KEY" "$USER_HOME/.bashrc" || echo 'export GEMINI_API_KEY="${GEMINI_API_KEY:-}"' >> "$USER_HOME/.bashrc"
-        grep -q "OPENAI_API_KEY" "$USER_HOME/.bashrc" || echo 'export OPENAI_API_KEY="${OPENAI_API_KEY:-}"' >> "$USER_HOME/.bashrc"
-        log_done "Exported default LLM environment variables in ~/.bashrc."
+        export OPENROUTER_API_KEY="${out_openrouter_key}"
+        export OPENAI_API_KEY="${out_openai_key}"
+        export GEMINI_API_KEY="${out_gemini_key}"
+    else
+        log_info "Keeping existing ~/.smrtk_llm.env aligned with preserved $PROXY_DIR/config.yaml."
     fi
 
+    if [ -f "$USER_HOME/.bashrc" ]; then
+        sed -i '/# SMRTK DEFAULT LLM CONFIGURATION/,/export DEFAULT_LLM_MODEL=/d' "$USER_HOME/.bashrc" 2>/dev/null || true
+        if ! grep -qF ".smrtk_llm.env" "$USER_HOME/.bashrc"; then
+            printf '\n[ -f "$HOME/.smrtk_llm.env" ] && . "$HOME/.smrtk_llm.env"\n' >> "$USER_HOME/.bashrc"
+        fi
+        log_done "Stored restricted LLM environment variables in ~/.smrtk_llm.env (0600) and sourced from ~/.bashrc."
+    fi
+
+    if [ "$write_yaml" = true ]; then
     # Update llm_config.py with this default LLM profile (clean name without provider prefix)
     log_step "Updating framework LLM configuration ($SCRIPT_DIR/llm_config.py)..."
     python3 - "$SCRIPT_DIR/llm_config.py" "$clean_model_name" <<'PYEOF'
-import sys, re
+import json, sys, re
 
 config_path = sys.argv[1]
 model_alias = sys.argv[2]
+model_alias_lit = json.dumps(model_alias)
 
 try:
     with open(config_path, "r", encoding="utf-8") as f:
@@ -832,10 +913,10 @@ try:
     profile_marker = "# [0] Configured Default Model - WSL2 Host"
     new_profiles = f"""    # [0] Configured Default Model - WSL2 Host
     {{
-        "name": "{model_alias}",
+        "name": {model_alias_lit},
         "base_url": "http://localhost:4000/v1", 
         "api_key": "sk-sandbox-fake-key",
-        "model": "{model_alias}",
+        "model": {model_alias_lit},
         "api_params": {{
             "temperature": 0.7,
             "top_p": 0.95,
@@ -848,10 +929,10 @@ try:
     }},
     # [1] Configured Default Model - Podman Container
     {{
-        "name": "{model_alias}",
+        "name": {model_alias_lit},
         "base_url": "http://host.containers.internal:4000/v1", 
         "api_key": "sk-sandbox-fake-key",
-        "model": "{model_alias}",
+        "model": {model_alias_lit},
         "api_params": {{
             "temperature": 0.7,
             "top_p": 0.95,
@@ -866,7 +947,7 @@ try:
 
     if profile_marker in content:
         pattern = r"    # \[0\] Configured Default Model - WSL2 Host.*?    # \[1\] Configured Default Model - Podman Container.*?\n    \},\n"
-        content = re.sub(pattern, new_profiles, content, flags=re.DOTALL)
+        content = re.sub(pattern, lambda _m: new_profiles, content, flags=re.DOTALL)
     else:
         content = content.replace("LLM_PROFILES = [\n", f"LLM_PROFILES = [\n{new_profiles}")
 
@@ -876,6 +957,9 @@ except Exception as e:
     print(f"Notice: llm_config.py profile update error: {e}", file=sys.stderr)
 PYEOF
     log_done "Updated $SCRIPT_DIR/llm_config.py with active default profiles (0 & 1)."
+    else
+        log_info "Keeping existing $SCRIPT_DIR/llm_config.py aligned with preserved $PROXY_DIR/config.yaml."
+    fi
 
     # LiteLLM Proxy Auto-Start helper in ~/.bashrc
     if [ -f "$USER_HOME/.bashrc" ] && ! grep -q "ZERO-TRUST AI PROXY AUTO-START" "$USER_HOME/.bashrc"; then
@@ -887,7 +971,7 @@ PYEOF
 if [ -d "$HOME/litellm_proxy" ] && [ -f "$HOME/litellm_proxy/config.yaml" ]; then
     if ! pgrep -f "litellm.*--port 4000" > /dev/null; then
         echo "🛡️ Starting Zero-Trust LiteLLM Proxy on port 4000..."
-        (cd "$HOME/litellm_proxy" && nohup "$HOME/.pixi/bin/pixi" run litellm --config config.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &)
+        (cd "$HOME/litellm_proxy" && nohup "$(command -v pixi 2>/dev/null || echo "$HOME/.pixi/bin/pixi")" run litellm --config config.yaml --host 127.0.0.1 --port 4000 > proxy.log 2>&1 &)
     fi
 fi
 EOF
@@ -898,7 +982,7 @@ EOF
     log_step "Starting LiteLLM proxy in the background on port 4000..."
     pkill -f "litellm.*--port 4000" 2>/dev/null || true
     sleep 1
-    (cd "$PROXY_DIR" && nohup "$PIXI_BIN" run litellm --config config.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &) || true
+    (cd "$PROXY_DIR" && nohup "$PIXI_BIN" run litellm --config config.yaml --host 127.0.0.1 --port 4000 > proxy.log 2>&1 &) || true
     sleep 2
     if pgrep -f "litellm.*--port 4000" > /dev/null; then
         log_done "LiteLLM Proxy is active and listening on port 4000."
@@ -950,7 +1034,7 @@ EOF
 
     # 7. Self-Test / Verification
     log_step "Running sandbox container self-verification test..."
-    if podman run --rm "${IMAGE_NAME}" pixi run python -c "import sys, fastmcp, sqlite_vec; print('Sandbox verification passed! Python:', sys.version)" 2>&1; then
+    if podman run --rm "${IMAGE_NAME}" pixi run --locked --manifest-path /app/pixi.toml python -c "import sys, fastmcp, sqlite_vec; print('Sandbox verification passed! Python:', sys.version)" 2>&1; then
         log_done "Rootless Podman sandbox self-test passed!"
     else
         log_warn "Sandbox verification test returned non-zero exit; please inspect Podman logs."
@@ -1001,7 +1085,11 @@ case "$MODE" in
             run_phase1_system
             echo ""
             log_step "Handing off to user '${TARGET_USER}' for Phase 2..."
-            su - "${TARGET_USER}" -c "bash '$SCRIPT_DIR/setup_wsl2.sh' --user-only --user '${TARGET_USER}'"
+            PHASE2_ARGS=("$SCRIPT_DIR/setup_wsl2.sh" --user-only --user "${TARGET_USER}")
+            if [ "$AUTO_CONFIRM" = true ]; then
+                PHASE2_ARGS+=("-y")
+            fi
+            sudo -H -u "${TARGET_USER}" -- bash "${PHASE2_ARGS[@]}"
         else
             log_info "Running as standard user ($(whoami)). Checking if system packages are installed..."
             if ! command -v podman &>/dev/null || ! command -v slirp4netns &>/dev/null; then

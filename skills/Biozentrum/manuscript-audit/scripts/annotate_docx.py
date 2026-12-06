@@ -433,6 +433,20 @@ def _find_target_span(full_text, target, occurrence=1):
             mm = pat_m.search(nf_compact)
             if mm:
                 return nf_idx[mm.start()], nf_idx[mm.end() - 1] + 1
+
+    # Fallback 4: Case-insensitive matching for targets >= 8 chars
+    if len(nt) >= 8:
+        pos_ci = _nth_find(nf.lower(), nt.lower(), occ)
+        if pos_ci != -1:
+            return pos_ci, pos_ci + len(target)
+
+    # Fallback 5: Multi-paragraph table cell join separator (' / ' from docx2txt.py)
+    if " / " in nt:
+        parts_slash = [p.strip() for p in nt.split(" / ") if len(p.strip()) >= 6]
+        for ps in parts_slash:
+            pos_ps = _nth_find(nf, ps, 1)
+            if pos_ps != -1:
+                return pos_ps, pos_ps + len(ps)
     return None
 
 
@@ -749,7 +763,7 @@ def ensure_comments_relationships(zin_files):
 
 
 _VALID_EDIT_KEYS = {
-    "para", "para_id", "pid",
+    "para", "para_id", "pid", "para_sub", "para_tbl", "table", "tbl",
     "target", "find", "search", "quote",
     "replacement", "replace", "new", "insert",
     "comment", "note", "issue",
@@ -791,8 +805,13 @@ def validate_and_normalize_edits(edits, json_path):
             )
         para_raw = item.get("para") if "para" in item else (item.get("para_id") or item.get("pid"))
         para_int = None
-        para_sub = None
+        para_sub = int(item["para_sub"]) if item.get("para_sub") is not None else None
         para_tbl = None
+        tbl_raw = item.get("para_tbl") if "para_tbl" in item else (item.get("table") or item.get("tbl"))
+        if tbl_raw is not None:
+            m_tr = re.search(r"\d+", str(tbl_raw))
+            if m_tr:
+                para_tbl = int(m_tr.group(0))
         if isinstance(para_raw, int):
             para_int = para_raw
         elif isinstance(para_raw, float):
@@ -869,6 +888,8 @@ def main():
         sys.exit(__doc__)
 
     in_docx, out_docx, edits_json = sys.argv[1], sys.argv[2], sys.argv[3]
+    if out_docx.lower().endswith(".json") and edits_json.lower().endswith(".docx"):
+        out_docx, edits_json = edits_json, out_docx
     if os.path.abspath(in_docx) == os.path.abspath(out_docx):
         sys.exit("ERROR: OUTPUT.docx must be a different path from INPUT.docx (never overwrite original).")
 

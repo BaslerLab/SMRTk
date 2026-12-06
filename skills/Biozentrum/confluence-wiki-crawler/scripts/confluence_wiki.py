@@ -63,6 +63,7 @@ import fnmatch
 import html
 import json
 import os
+import posixpath
 import re
 import struct
 import sys
@@ -326,10 +327,16 @@ def load_crawler_names(explicit_token_file: Optional[str] = None) -> Tuple[List[
     return ident["all_names"], ident["source"]
 
 
+def _normalize_space_key(space_key: Optional[str]) -> str:
+    """Preserves exact case for Confluence personal space keys (~username) and uppercases standard keys."""
+    k = (space_key or "").strip()
+    return k if k.startswith("~") else k.upper()
+
+
 def _parse_space_list(raw_str: str) -> Tuple[List[str], bool]:
     """
     Parses a comma-separated list of Confluence space keys.
-    Returns (normalized_upper_space_keys, has_wildcard).
+    Returns (normalized_space_keys, has_wildcard).
     """
     if not raw_str or raw_str.strip() in PLACEHOLDER_SPACE_LISTS:
         return [], False
@@ -342,9 +349,9 @@ def _parse_space_list(raw_str: str) -> Tuple[List[str], bool]:
         if tok in ("*", "ALL", "all"):
             wildcard = True
         else:
-            up = tok.upper()
-            if up not in spaces:
-                spaces.append(up)
+            norm = _normalize_space_key(tok)
+            if norm not in spaces:
+                spaces.append(norm)
     return spaces, wildcard
 
 
@@ -1339,7 +1346,7 @@ class GuardedCrawlerConfluenceClient:
         raw = getattr(self, "elevated_access_spaces", None)
         if raw is None:
             raw = getattr(self, "default_access_spaces", [])
-        return [s.strip().upper() for s in (raw or []) if s.strip()]
+        return [_normalize_space_key(s) for s in (raw or []) if str(s).strip()]
 
     def _get_elevated_wildcard(self) -> bool:
         return bool(
@@ -1350,7 +1357,7 @@ class GuardedCrawlerConfluenceClient:
     def _get_default_search_spaces_list(self) -> List[str]:
         raw = getattr(self, "default_spaces", None)
         if raw:
-            return [s.strip().upper() for s in raw if s.strip()]
+            return [_normalize_space_key(s) for s in raw if str(s).strip()]
         return self._get_elevated_spaces_list()
 
     def _is_space_guard_active(self) -> bool:
@@ -1386,7 +1393,7 @@ class GuardedCrawlerConfluenceClient:
         if not self._is_space_guard_active():
             return "elevated-access"
 
-        ro_list = [s.strip().upper() for s in getattr(self, "readonly_spaces", []) if s.strip()]
+        ro_list = [_normalize_space_key(s) for s in getattr(self, "readonly_spaces", []) if str(s).strip()]
         rw_list = self._get_elevated_spaces_list()
         ro_wild = bool(getattr(self, "readonly_wildcard", False))
         rw_wild = self._get_elevated_wildcard()
@@ -1395,7 +1402,7 @@ class GuardedCrawlerConfluenceClient:
         if not configured:
             return "unconfigured"
 
-        clean_key = (space_key or "").strip().upper()
+        clean_key = _normalize_space_key(space_key)
         if not clean_key:
             return "blocked"
 
@@ -1651,16 +1658,24 @@ class GuardedCrawlerConfluenceClient:
             else:
                 self._assert_space_readable(sp, f"search in space {sp!r}")
 
-        if referenced_spaces:
-            return cql
-
         ro_wild = bool(getattr(self, "readonly_wildcard", False))
         rw_wild = self._get_elevated_wildcard()
-        ro_list = [s.strip().upper() for s in getattr(self, "readonly_spaces", []) if s.strip()]
+        ro_list = [_normalize_space_key(s) for s in getattr(self, "readonly_spaces", []) if str(s).strip()]
         rw_list = self._get_elevated_spaces_list()
         def_list = [s for s in self._get_default_search_spaces_list() if self.is_space_readable(s)]
 
-        if require_writable:
+        if referenced_spaces:
+            # Never return explicit space-containing CQL unwrapped (OR/NOT clauses could query blocked spaces);
+            # always intersect with the effective configured space policy.
+            if require_writable:
+                if rw_wild:
+                    return cql
+                allowed_spaces = rw_list
+            else:
+                if ro_wild or rw_wild:
+                    return cql
+                allowed_spaces = list(dict.fromkeys(rw_list + ro_list))
+        elif require_writable:
             if rw_wild:
                 return cql
             allowed_spaces = rw_list
@@ -1689,16 +1704,87 @@ class GuardedCrawlerConfluenceClient:
                 self._assert_space_readable(None, "execute CQL query")
             return cql
 
+        def _validate_cql_clause_syntax(expr: str) -> None:
+            in_q = None
+            esc = False
+            depth = 0
+            for ch in expr:
+                if in_q:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == in_q:
+                        in_q = None
+                else:
+                    if ch in ('"', "'"):
+                        in_q = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth < 0:
+                            raise PermissionError(
+                                "[CRAWLER SPACE GUARD] Refusing CQL with unbalanced parentheses or quotes while space guard is active."
+                            )
+            if in_q is not None or depth != 0:
+                raise PermissionError(
+                    "[CRAWLER SPACE GUARD] Refusing CQL with unbalanced parentheses or quotes while space guard is active."
+                )
+
         if len(allowed_spaces) == 1:
             space_clause = f'space = "{allowed_spaces[0]}"'
         else:
             quoted = ", ".join(f'"{s}"' for s in allowed_spaces)
             space_clause = f"space IN ({quoted})"
 
-        m_order = re.search(r"\bORDER\s+BY\b", cql, flags=re.IGNORECASE)
-        if m_order:
-            body_part = cql[: m_order.start()].strip()
-            order_part = cql[m_order.start() :].strip()
+        def _find_unquoted_order_by(expr: str) -> Optional[int]:
+            in_q = None
+            esc = False
+            depth = 0
+            n = len(expr)
+            i = 0
+            while i < n:
+                ch = expr[i]
+                if in_q:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == in_q:
+                        in_q = None
+                    i += 1
+                    continue
+                if ch in ('"', "'"):
+                    in_q = ch
+                    i += 1
+                    continue
+                if ch == "(":
+                    depth += 1
+                    i += 1
+                    continue
+                if ch == ")":
+                    depth -= 1
+                    i += 1
+                    continue
+                if depth == 0 and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")):
+                    m_ord = re.match(r"ORDER\s+BY\b", expr[i:], flags=re.IGNORECASE)
+                    if m_ord:
+                        return i
+                i += 1
+            return None
+
+        _validate_cql_clause_syntax(cql)
+        order_idx = _find_unquoted_order_by(cql)
+        if order_idx is not None:
+            body_part = cql[:order_idx].strip()
+            order_part = cql[order_idx:].strip()
+            _validate_cql_clause_syntax(body_part)
+            unquoted_order = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'', '""', order_part)
+            if re.search(r'[()]|\b(?:OR|AND)\b', unquoted_order, re.IGNORECASE):
+                raise PermissionError(
+                    "[CRAWLER SPACE GUARD] Refusing CQL ORDER BY clause with boolean/parenthesis operators while space guard is active."
+                )
             if body_part:
                 return f"{space_clause} AND ({body_part}) {order_part}"
             return f"{space_clause} {order_part}"
@@ -1794,7 +1880,7 @@ class GuardedCrawlerConfluenceClient:
             )
 
         space_key = self._extract_space_key_from_obj(existing)
-        if self._is_space_guard_active() and (space_key or getattr(self, "space_policy_configured", False) is False):
+        if self._is_space_guard_active():
             if action_label == "verify":
                 self._assert_space_readable(space_key, f"verify blogpost ID {clean_id}")
             else:
@@ -1884,8 +1970,8 @@ class GuardedCrawlerConfluenceClient:
 
         space_key = self._extract_space_key_from_obj(existing)
         if not space_key and self._is_space_guard_active() and actual_page_id:
-            space_key = getattr(self, "_content_space_cache", {}).get(actual_page_id, "")
-        if self._is_space_guard_active() and (space_key or getattr(self, "space_policy_configured", False) is False):
+            space_key = self._get_content_space_key(actual_page_id, existing)
+        if self._is_space_guard_active():
             if action_label == "verify":
                 self._assert_space_readable(space_key, f"verify comment ID {clean_id}")
             else:
@@ -2016,7 +2102,7 @@ class GuardedCrawlerConfluenceClient:
                 ):
                     if self._is_space_guard_active():
                         target_page_id = str(container.get("id")).strip()
-                        target_space = self._get_content_space_key(target_page_id, container)
+                        target_space = self._get_content_space_key(target_page_id, None)
                         self._assert_space_writable(
                             target_space,
                             f"add comment on page ID {target_page_id}",
@@ -2097,6 +2183,23 @@ class GuardedCrawlerConfluenceClient:
             f"[CRAWLER GUARD] HTTP method '{m}' is strictly prohibited in confluence-wiki-crawler."
         )
 
+    def _assert_same_origin(self, target_url: str) -> None:
+        """Prevents leaking Authorization PAT credentials or sending requests outside self.base_url's origin."""
+        def _origin_key(raw: str) -> tuple[str, str, int]:
+            p = urllib.parse.urlparse(raw.strip())
+            sch = (p.scheme or "").lower()
+            host = (p.hostname or "").lower().rstrip(".")
+            port = p.port if p.port is not None else (443 if sch == "https" else 80 if sch == "http" else 0)
+            return sch, host, port
+
+        target_origin = _origin_key(target_url)
+        base_origin = _origin_key(self.base_url)
+        if target_origin[0] not in ("http", "https") or not target_origin[1] or target_origin != base_origin:
+            raise PermissionError(
+                f"[CRAWLER GUARD] Refusing request to external origin '{target_url}' "
+                f"(allowed base origin: '{self.base_url}')."
+            )
+
     def request(
         self,
         method: str,
@@ -2109,11 +2212,13 @@ class GuardedCrawlerConfluenceClient:
         allow_redirects: bool = True,
     ) -> requests.Response:
         """Executes a strictly validated HTTP request against Confluence."""
-        if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
-            url = path_or_url
+        raw_target = (path_or_url or "").strip()
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw_target):
+            url = raw_target
         else:
-            url = f"{self.base_url}/{path_or_url.lstrip('/')}"
+            url = f"{self.base_url}/{raw_target.lstrip('/')}"
 
+        self._assert_same_origin(url)
         self._validate_scoped_write(method, url, json_body, files, data)
 
         if method.upper() != "GET" and hasattr(self, "_page_cache"):
@@ -2132,17 +2237,50 @@ class GuardedCrawlerConfluenceClient:
         if json_body is not None:
             headers["Content-Type"] = "application/json"
 
+        cur_method = method.upper()
+        cur_url = url
+        cur_params = params
+        cur_json = json_body
+        max_redirects = 5 if allow_redirects else 0
         resp = self.session.request(
-            method=method.upper(),
-            url=url,
-            params=params,
-            json=json_body,
+            method=cur_method,
+            url=cur_url,
+            params=cur_params,
+            json=cur_json,
             headers=headers,
             timeout=self.timeout,
             verify=self.verify_ssl,
             stream=stream,
-            allow_redirects=allow_redirects,
+            allow_redirects=False,
         )
+        redirect_hops = 0
+        while allow_redirects and resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
+            redirect_hops += 1
+            if redirect_hops > max_redirects:
+                break
+            next_url = urllib.parse.urljoin(cur_url, resp.headers["location"])
+            self._assert_same_origin(next_url)
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if resp.status_code == 303 or (resp.status_code in (301, 302) and cur_method == "POST"):
+                cur_method = "GET"
+                cur_json = None
+            cur_url = next_url
+            cur_params = None
+            self._validate_scoped_write(cur_method, cur_url, cur_json, None, None)
+            resp = self.session.request(
+                method=cur_method,
+                url=cur_url,
+                params=cur_params,
+                json=cur_json,
+                headers=headers,
+                timeout=self.timeout,
+                verify=self.verify_ssl,
+                stream=stream,
+                allow_redirects=False,
+            )
         if not resp.ok:
             snippet = ""
             try:
@@ -2183,8 +2321,7 @@ class GuardedCrawlerConfluenceClient:
                 "(or the CLI 'search' / 'recent-edits' commands) when querying with CQL."
             )
         if self._is_space_guard_active():
-            m_exp = re.search(r"/rest/experimental/content/(\d+)", str(path))
-            if m_exp:
+            for m_exp in re.finditer(r"/rest/experimental/content/(\d+)", str(path), flags=re.IGNORECASE):
                 exp_cid = m_exp.group(1)
                 space_key = self._get_content_space_key(exp_cid)
                 self._assert_space_readable(space_key, f"access experimental content endpoint for ID {exp_cid}")
@@ -2311,7 +2448,7 @@ class GuardedCrawlerConfluenceClient:
         if isinstance(page_cache, dict) and cache_key in page_cache:
             cached_page = page_cache[cache_key]
             s_key = self._extract_space_key_from_obj(cached_page)
-            if self._is_space_guard_active() and (s_key or getattr(self, "space_policy_configured", False) is False):
+            if self._is_space_guard_active():
                 self._assert_space_readable(s_key, f"read page/content ID {page_id}")
             return cached_page
 
@@ -2339,7 +2476,7 @@ class GuardedCrawlerConfluenceClient:
         space_key = self._extract_space_key_from_obj(page)
         if space_key and hasattr(self, "_content_space_cache"):
             self._content_space_cache[clean_pid] = space_key
-        if self._is_space_guard_active() and (space_key or getattr(self, "space_policy_configured", False) is False):
+        if self._is_space_guard_active():
             self._assert_space_readable(space_key, f"read page/content ID {page_id}")
         if isinstance(page_cache, dict):
             page_cache[cache_key] = page
@@ -2433,7 +2570,7 @@ class GuardedCrawlerConfluenceClient:
                     if tier == "rest_api_version"
                     else f"/rest/experimental/content/{clean_id}/version"
                 )
-                fetch_limit = max(max_items, 1000) if (since_epoch is not None or until_epoch is not None) else max_items
+                fetch_limit = max(max_items, 10000) if (since_epoch is not None or until_epoch is not None) else max_items
                 try:
                     try:
                         raw_items = self.get_paginated(
@@ -4472,20 +4609,126 @@ def _parse_raw_get_params(raw_params: Optional[str]) -> Optional[Dict[str, Any]]
 
 def cmd_raw_get(client: GuardedCrawlerConfluenceClient, args: argparse.Namespace) -> None:
     params = _parse_raw_get_params(args.params)
+    endpoint = args.endpoint
     if client._is_space_guard_active():
-        m_content = re.search(r"/rest/(?:api|experimental|likes/1\.0)/content/(\d+)", args.endpoint)
-        if m_content:
-            space_key = client._get_content_space_key(m_content.group(1))
-            client._assert_space_readable(space_key, f"raw-get content ID {m_content.group(1)}")
-        m_space = re.search(r"/rest/api/space/([^/?#]+)", args.endpoint)
-        if m_space:
-            client._assert_space_readable(urllib.parse.unquote(m_space.group(1)), f"raw-get space {m_space.group(1)!r}")
+        ep_parsed = urllib.parse.urlparse(endpoint)
+        ep_qs = dict(urllib.parse.parse_qsl(ep_parsed.query, keep_blank_values=True))
+        if ep_qs:
+            # Merge query params into params so validation & CQL scoping cover embedded query args too
+            merged_params = dict(ep_qs)
+            if params:
+                merged_params.update(params)
+            params = merged_params
+            endpoint = urllib.parse.urlunparse(ep_parsed._replace(query=""))
+
+        decoded_path = ep_parsed.path
+        for _ in range(5):
+            next_path = urllib.parse.unquote(decoded_path)
+            if next_path == decoded_path:
+                break
+            decoded_path = next_path
+        if ep_parsed.params or ";" in decoded_path or "\\" in decoded_path or any(ord(c) < 32 for c in decoded_path):
+            raise PermissionError(
+                "[CRAWLER GUARD] Ambiguous path syntax (backslash, semicolon, or control characters) is not permitted in raw-get endpoints."
+            )
+        decoded_path = re.sub(r"/{2,}", "/", decoded_path)
+        if any(seg in (".", "..") for seg in decoded_path.split("/")):
+            raise PermissionError(
+                "[CRAWLER GUARD] Dot-segments ('.' / '..') are not permitted in raw-get endpoints."
+            )
+        had_trailing_slash = decoded_path.endswith("/")
+        normalized_path = posixpath.normpath(decoded_path) if decoded_path else "/"
+        if had_trailing_slash and normalized_path != "/" and not normalized_path.endswith("/"):
+            normalized_path += "/"
+        if not normalized_path.startswith("/"):
+            normalized_path = "/" + normalized_path
+        endpoint = urllib.parse.urlunparse(
+            ep_parsed._replace(
+                path=urllib.parse.quote(normalized_path, safe="/:@!$&'()*+,=~-._"),
+                params="",
+                query="",
+                fragment="",
+            )
+        )
+        canon_path = re.sub(r"/rest/api/latest(?=/|$)", "/rest/api", normalized_path, flags=re.IGNORECASE)
+        norm_path = canon_path.rstrip("/")
+        norm_path_lower = norm_path.lower()
+
+        content_ids_checked: List[str] = []
+        for m_cid in re.finditer(r"/rest/(?:api|experimental|likes/1\.0)/content/(\d+)", canon_path, flags=re.IGNORECASE):
+            cid = m_cid.group(1)
+            content_ids_checked.append(cid)
+            space_key = client._get_content_space_key(cid)
+            client._assert_space_readable(space_key, f"raw-get content ID {cid}")
+        m_content = bool(content_ids_checked)
+
+        for m_sp in re.finditer(r"/rest/api/space/([^/?#]+)", canon_path, flags=re.IGNORECASE):
+            sp_key = urllib.parse.unquote(m_sp.group(1))
+            client._assert_space_readable(sp_key, f"raw-get space {m_sp.group(1)!r}")
+
         if params:
             if "spaceKey" in params:
                 client._assert_space_readable(str(params["spaceKey"]), f"raw-get in space {params['spaceKey']!r}")
             if "cql" in params:
                 params["cql"] = client._scope_cql_to_allowed_spaces(str(params["cql"]))
-    data = client.get_json(args.endpoint, params=params)
+
+        if (norm_path_lower.endswith("/rest/api/content") or norm_path_lower.endswith("/rest/experimental/content")) and not (params and params.get("spaceKey")):
+            raise PermissionError(
+                "[CRAWLER GUARD] Unscoped raw-get on '/rest/api/content' is blocked while space guard is active. "
+                "Specify '--params spaceKey=<ALLOWED_SPACE>'."
+            )
+        if (norm_path_lower.endswith("/rest/api/content/search") or norm_path_lower.endswith("/rest/api/search")) and not (params and params.get("cql")):
+            raise PermissionError(
+                "[CRAWLER GUARD] Unscoped raw-get search without 'cql' is blocked while space guard is active."
+            )
+        if norm_path_lower.endswith("/rest/api/space") and not (params and params.get("spaceKey")):
+            raise PermissionError(
+                "[CRAWLER GUARD] Unscoped raw-get on '/rest/api/space' is blocked while space guard is active. "
+                "Specify '--params spaceKey=<ALLOWED_SPACE>'."
+            )
+
+    data = client.get_json(endpoint, params=params)
+    if client._is_space_guard_active() and isinstance(data, dict):
+        if isinstance(data.get("results"), list):
+            filtered_results = []
+            for item in data["results"]:
+                if not isinstance(item, dict):
+                    filtered_results.append(item)
+                    continue
+                content_obj = item.get("content") if isinstance(item.get("content"), dict) else item
+                s_key = (
+                    (content_obj.get("space") or {}).get("key")
+                    if isinstance(content_obj.get("space"), dict)
+                    else ""
+                ) or client._extract_space_key_from_obj(content_obj)
+                if not s_key and isinstance(item.get("key"), str) and "/rest/api/space" in norm_path_lower:
+                    s_key = item.get("key", "")
+                is_space_scoped_item = (
+                    ("content" in item)
+                    or (str(item.get("type", "")).lower() in ("page", "blogpost", "comment", "attachment", "space", "global", "personal"))
+                    or norm_path_lower.endswith(("/rest/api/search", "/rest/api/content/search", "/rest/api/content", "/rest/experimental/content", "/rest/api/space"))
+                )
+                if s_key:
+                    if not client.is_space_readable(s_key):
+                        continue
+                elif is_space_scoped_item and not m_content:
+                    continue
+                filtered_results.append(item)
+            data["results"] = filtered_results
+            if "size" in data and isinstance(data["size"], int):
+                data["size"] = len(filtered_results)
+        elif (
+            str(data.get("type", "")).lower() in ("page", "blogpost", "comment", "attachment", "space", "global", "personal")
+            or isinstance(data.get("space"), dict)
+            or "/rest/api/content" in norm_path_lower
+            or "/rest/experimental/content" in norm_path_lower
+            or "/rest/api/space" in norm_path_lower
+        ):
+            s_key = client._extract_space_key_from_obj(data)
+            if not s_key and "/rest/api/space" in norm_path_lower and isinstance(data.get("key"), str):
+                s_key = data.get("key", "")
+            if s_key or not m_content:
+                client._assert_space_readable(s_key, f"raw-get {norm_path}")
     print(json.dumps(data, indent=2))
 
 

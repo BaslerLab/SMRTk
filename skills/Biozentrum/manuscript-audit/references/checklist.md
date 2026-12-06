@@ -88,24 +88,30 @@ Always inspect the full figure page at 150–200 DPI for layout, then crop and i
   - **Ordered Descriptions of Multi-Graph Panels**: If a panel contains two graphs (`left` and `right`), the legend should describe them in left-to-right order (not right-to-left).
 
 ### 3.3 Channels, Labels, Annotations & Scale Bars
-- **Fluorescence / Color Channel Completeness**: Every color channel visible in a merged image or shown as a separate grayscale column (e.g., cyan, magenta, red, green, grey/white) must be identified with its marker/fluorophore and color in the legend.
+- **Fluorescence / Color Channel Completeness & Multi-Row `Merge` Consistency**:
+  - Every color channel visible in a merged image or shown as a separate grayscale column (e.g., cyan, magenta, red, green, grey/white) must be identified with its marker/fluorophore and color in the legend (and when a single-channel panel is rendered in grayscale, the legend should not describe it ONLY by its merged-overlay pseudocolor).
+  - Across multi-row microscopy montages with a `Merge`/`Overlay` column alongside `DIC`/`Brightfield`/`Phase` and fluorescence channels, verify that every row's `Merge` image includes the same composite layers (watching for any row where `Merge` has a pure-black background because the DIC/brightfield layer was accidentally omitted).
+  - Cross-check the fluorescent tag/reporter name (`GFP`, `EGFP`, `mNG`, `mGL`, `mCherry`, `tdTomato`) in each panel's artwork against both its specific panel legend `(A)..(Z)` and the manuscript's Strain/Sample Table (`consistency_audit.py` Section 12 & `render_figs.py page-text`).
 - **Annotation Symbol & Color-Key Fidelity**:
   - Check every **arrow**, **arrowhead** (triangle), **asterisk (`*`)**, **dashed/dotted outline**, **solid/dashed box**, **crosshair**, and **axis arrow (`X, Y, Z`)** drawn on the image.
   - Verify that the symbol is mentioned in the legend with the **exact terminology** (`arrowhead` vs. `arrow`) and that it points to what the legend claims (e.g., watch for arrowheads pointing to cytosolic bacterial clusters while the legend says *"arrows highlight host nuclei"*!).
   - Verify color-key mappings (`yellow, black, and white boxes represent X, Y, and Z`) pixel-by-pixel against the column headers and image.
   - Flag low-contrast annotations (e.g., a black dashed box drawn on a dark fluorescence background).
-- **Scale Bar Presence & Proportionality**:
+- **Scale Bar Presence, Legibility & Proportionality**:
   - Every micrograph (and every independent example/inset, such as `Example 2` in a two-example figure or the right image in a two-image panel) should have a visible scale bar or an explicit shared-scale statement.
-  - **Reverse Error**: Every scale bar drawn on an image (e.g., in `Figure S3 RAW image`) must have its physical length (`µm`, `nm`, `mm`) stated in the legend!
+  - **Reverse Error & Speck Scale Bars**: Every scale bar drawn on an image (e.g., in `Figure S3 RAW image`) must have its physical length (`µm`, `nm`, `mm`) stated in the legend, and the drawn scale bar must be wide enough to be visually legible (not a tiny `<2%`-width speck).
   - **Multiple Scale Bars in One Panel**: If different rows/insets of the same panel have different magnifications and different scale bar lengths (e.g., `WT` row vs. `ΔmutA` row), the legend must state both scale bar values rather than a single value.
   - **Geometric Sanity Check**: If an overview image has a `100 µm` scale bar and a dashed box that is ~`80 µm` wide, the scale bar inside the magnified view of that box (~25% of the box width) cannot be `50 µm`—it is `20 µm`! Always check that overview vs. inset scale bar numbers are geometrically consistent.
 
 ### 3.4 In-Image Text, Axes, Condition Labels, Schematics & Image Integrity (400 DPI Check)
 - **Spelling & Grammar of Figure Text (`render_figs.py page-text --compare-text` + Visual Inspection)**: Read every header, axis label, and legend key inside the figure artwork at high DPI:
-  - Catch spelling or grammatical errors in workflow headers, legends, and axis titles.
+  - Catch spelling or grammatical errors in workflow headers, legends, and axis titles (using the explicit character diff and `recommended_crop_px` reported by `render_figs.py page-text`).
   - Check consistency of column headers and embedded PDF identifiers against the `.docx` text.
-- **Axis Breaks & Colorbar Orientation**:
+- **Axis Breaks, Colorbar Orientation, 45°-Rotated Tick Labels, Bipartite Plots & Concentration Wedges**:
   - Check for undisclosed y-axis breaks/truncations and inverted or out-of-order heatmap/colorbar tick labels.
+  - On bar/scatter charts with 45°-rotated x-axis labels, trace the top-right end of each label vertically to its bar column and verify total bar count equals total label count before flagging alignment errors.
+  - On bipartite / paired connecting-line plots (slopegraphs connecting left-column values to right-column values across a central gap), do **not** rely solely on line color (which often encodes statistical significance or category); trace each connecting line geometrically from its left endpoint to its right endpoint to verify whether lines cross or increase/decrease.
+  - On concentration/titration wedges (`◢` / `◣`), verify that the wide base corresponds to the highest concentration and the narrow tip to the lowest concentration (`wide -> narrow = high -> low`), cross-checking against any numerical doses printed below the lanes.
 - **Missing Condition Titles & Prose-vs-Legend Panel Swaps**:
   - If one panel has a condition title above it, its paired control panel should have a corresponding title.
   - Check whether the Results prose swaps adjacent panel letters relative to the Figure Legend and artwork.
@@ -114,8 +120,8 @@ Always inspect the full figure page at 150–200 DPI for layout, then crop and i
 - **Schematic Logic, Stoichiometry & Boundary Consistency**:
   - In schematic or model diagrams, trace directional arrows (activation vs. inhibition, input vs. output) against the experimental findings reported in the Results.
   - Verify that multi-subunit stoichiometries and structural/domain boundary coordinates in diagrams are arithmetically consistent and non-overlapping.
-- **Image, Gel & Blot Crop Integrity**:
-  - Inspect all gels, blots, plates, and image crops across Main and Supplementary figures for accidental duplication/reuse, horizontal mirroring, uncropped borders, unlabeled size/weight markers, or undisclosed lane splicing.
+- **Image, Gel, Blot & Curve Duplication Integrity**:
+  - Inspect all gels, blots, plates, image crops, and plotted line/bar series across Main and Supplementary figures for accidental duplication/reuse (including two curves for different conditions that plot the exact same data points), horizontal mirroring, uncropped borders, unlabeled size/weight markers, or undisclosed lane splicing.
 
 ### 3.5 Supplementary Video & Movie Verification (`render_figs.py video`)
 - **Container, Stream & Playback Metadata Hygiene**:
@@ -141,20 +147,20 @@ Always inspect the full figure page at 150–200 DPI for layout, then crop and i
   - Verify that the prose description of quantitative plots, indices, or normalization formulas in the Results and Figure Legends is mathematically valid and consistent with Materials & Methods.
   - Verify that Office MathML (`<m:oMath>`) equations extracted by `docx2txt.py` use the exact same variable symbols and subscripts/superscripts as the surrounding prose definitions, worked numerical examples, and figure axis labels.
 - **Excel Source Data, `.csv`/`.tsv`/`.zip` Archives, Supplementary Spreadsheets & XFA Reporting Checklists (`scripts/xlsx_audit.py`)**:
-  - Compare the `n`, `mean`, `SD`, `SEM`, and `median` computed by `xlsx_audit.py`—as well as any paired adjacent-column differences (`Paired(B-A)`) or replicate time series—against the `mean ± SD/SEM` and sample-size `n` claims in the manuscript text and figure legends.
+  - Compare the `n`, `mean`, `SD`, `SEM`, and `median` computed by `xlsx_audit.py`—as well as any paired adjacent-column differences (`Paired(B-A)`), replicate time series, `[Row Header Labels in Col A]`, `[Replicate Column Count per Condition]`, and `[Named Category Rows]` (including auto-joined companion CSVs inside `.zip` archives)—against the `mean ± SD/SEM`, category percentage (`%`), and sample-size `n` claims in the manuscript text and figure legends.
   - Check whether a `mean ± SD` statement in the prose accidentally reports a second group's mean in place of the first group's SD (`Mean-as-SD conflation`), or confuses a window average with a cumulative sum.
-  - Check every `.xlsx`/`.csv` supplementary table, `.zip` archive (sequence counts in `.fasta`/`.aln` files and archive filename typos), and reporting checklist for unfilled template strings (`<insert here>`, `TODO`), non-numeric censored tokens embedded inside numeric series, Excel formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`), and incomplete figure/panel rows.
+  - Check every `.xlsx`/`.csv` supplementary table, `.zip` archive (sequence counts in `.fasta`/`.aln` files and archive filename typos), and reporting checklist for unfilled template strings (`<insert here>`, `TODO`), missing replicate columns for specific conditions, non-numeric censored tokens embedded inside numeric series, Excel formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`), and incomplete figure/panel rows.
   - When an Adobe XFA PDF Reporting Summary is included (extracted by `xlsx_audit.py`, including `/FlateDecode` compressed object streams), compare its filled fields (such as data exclusion statements, data availability statements, descriptive statistics definitions, and reagent validation details) against the manuscript text, Methods, and source data.
 
 ### 4.2 Experimental Recipes, Dilutions & Cross-Section Parameters
 - **Dilution & Concentration Arithmetic** (`scripts/consistency_audit.py`):
   - Recompute stock-to-working dilutions (`V_stock / V_total = C_final / C_stock`) and check for 10-fold calculation errors or discrepancies between concentrations stated in Results vs. Methods/Legends.
-- **Cross-Section Parameter Consistency**:
-  - Compare experimental parameters—such as time windows, temperatures, concentrations, doses, wash counts/durations, and analysis thresholds—across Results, Materials & Methods, Figure Legends, Tables, and Video Legends.
+- **Cross-Section Parameter & Threshold Precision Consistency**:
+  - Compare experimental parameters—such as time windows, temperatures, concentrations, doses, wash counts/durations, and analysis thresholds (including threshold decimal precision drift like `>0.55` vs. `>0.555`)—across Results, Materials & Methods, Figure Legends, Tables, and Video Legends.
 
 ### 4.3 Physical Plausibility, Headline Claims & Source-Protocol Cross-Check
 - **Physical & Methodological Plausibility**:
-  - Check that stated physical measurements, resolution claims, scaling factors, and unit conversions (e.g., 1D linear vs. 2D area vs. 3D volume scaling) are physically and mathematically sound.
+  - Check that stated physical measurements, resolution claims, scaling factors, physical quantity/unit pairings (e.g., y-axis derivative amplitude in `fringes/S` vs. sedimentation coefficient peak position in `S`), and unit conversions (e.g., 1D linear vs. 2D area vs. 3D volume scaling) are physically and mathematically sound.
 - **Headline Quantitative Claim Completeness**:
   - Central quantitative claims in the Abstract/Results should have a measurement procedure in Materials & Methods, an explicit sample size (`n`), and a corresponding figure panel, table, or `mean ± SD/SEM`.
 - **Published Source-Protocol Verification**:
@@ -193,9 +199,9 @@ When auditing a submission or post-review resubmission that includes a point-by-
 
 1. **Consecutive Duplicate Words, Garbled Clauses & Copy-Paste Legend Duplication**:
    - Check for immediate word repetitions (`"the the"`), leftover draft clause duplications within the same sentence, and duplicated paragraph blocks inside figure legends.
-2. **Nomenclature, Acronym & Cross-Table Consistency**:
-   - Check for within-document nomenclature variations (e.g., prefix/suffix drift, hyphenated-vs-unhyphenated variants, and character transpositions in recurring identifiers or acronyms).
-   - Verify that every strain, construct, or reagent code mentioned in the Main Text/Legends is present in the corresponding Strain/Reagent Table (and vice versa), that table-vs-prose decimal precision matches (`2.9` in prose vs. `2.85` in Table 1), and flag any caption-only tables whose body is missing from both the `.docx` and `.xlsx` files.
+2. **Nomenclature, Gene/Protein Italics, Acronym & Cross-Table Consistency**:
+   - Check for within-document nomenclature variations (e.g., prefix/suffix drift, hyphenated-vs-unhyphenated variants, character transpositions in recurring identifiers or acronyms, and Word XML `<w:i/>` italic vs. Roman formatting consistency for lowercase gene symbols `tssB` vs. capitalized protein symbols `TssB`).
+   - Verify that every strain, construct, or `<gene>-<reporter>` fusion (`TssA-msfGFP`, `clpV-mCherry2`) mentioned in the Main Text/Legends matches the corresponding Strain/Reagent Table (and vice versa), that table-vs-prose decimal precision matches (`2.9` in prose vs. `2.85` in Table 1), and flag any caption-only tables whose body is missing from both the `.docx` and `.xlsx` files.
    - Check software/package version consistency across Main Text, Materials & Methods, and Figure Legends.
 3. **Context-Sensitive Homophones & Malapropisms**:
    - Watch for valid-English words that pass standard spellcheckers but are wrong in technical context (e.g., `dies` vs. `dyes`, `silicon oil` vs. `silicone oil`, `unclear` vs. `nuclear`, `stain` vs. `strain`, `track` vs. `tract`, `compliment` vs. `complement`, `principle` vs. `principal`, `discreet` vs. `discrete`, `statically` vs. `statistically`, `rational` vs. `rationale`).

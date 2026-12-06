@@ -13,7 +13,19 @@ import atexit
 import shutil
 import hashlib
 import types
+import pprint
+import shlex
+import stat
+import tempfile
+import threading
+import uuid
+import urllib.parse
+
+_SKILLS_STATE_LOCK = threading.Lock()
+import ipaddress
 from datetime import datetime
+import httpx
+import openai
 from openai import AsyncOpenAI
 import tiktoken
 from mcp import ClientSession, StdioServerParameters
@@ -99,16 +111,26 @@ parser.add_argument("--mcp", type=str, help="Comma-separated external MCP server
 parser.add_argument("--all-mcp", action="store_true", help="Enable all configured external MCP servers")
 parser.add_argument("--skills", type=str, help="Comma-separated host skill packs or skills to load into session (e.g. --skills development,mcp-builder)")
 parser.add_argument("--all-skills", action="store_true", help="Load all available skills from ./skills into the session")
+parser.add_argument("-i", "--input-dir", type=str, help="Host input directory to mount read-only at /app/host_input (default: ./my_host_input)")
+parser.add_argument("--no-color", action="store_true", help="Disable ANSI color codes in console output (default: color enabled)")
 
 cli_args = parser.parse_args()
 
 # Apply Overrides BEFORE any LLM clients initialize
 if cli_args.format: config.FORMAT_MODE = cli_args.format
 if cli_args.verbosity: config.VERBOSITY_MODE = cli_args.verbosity
+if cli_args.input_dir:
+    config.HOST_INPUT_DIR = os.path.realpath(os.path.abspath(cli_args.input_dir))
 if cli_args.session:
     if not re.fullmatch(r"^[A-Za-z0-9._-]{1,64}$", cli_args.session):
         parser.error(f"Invalid session ID '{cli_args.session}'. Must be 1-64 characters matching [A-Za-z0-9._-].")
     config.SESSION_ID = cli_args.session
+_max_profile_idx = len(config.LLM_PROFILES) - 1
+for _role_flag in ("brain", "coder", "summarizer", "adviser", "analyst", "architect"):
+    _idx_val = getattr(cli_args, _role_flag, None)
+    if _idx_val is not None and not (0 <= _idx_val <= _max_profile_idx):
+        parser.error(f"Invalid --{_role_flag} index {_idx_val}. Valid range is 0..{_max_profile_idx}.")
+
 if cli_args.brain is not None: config.ACTIVE_BRAIN_PROFILE = cli_args.brain
 if cli_args.coder is not None: config.ACTIVE_CODER_PROFILE = cli_args.coder
 if cli_args.summarizer is not None: config.ACTIVE_SUMMARIZER_PROFILE = cli_args.summarizer
@@ -127,18 +149,29 @@ logging.getLogger("mcp").setLevel(logging.WARNING)
 logging.getLogger("fastmcp").setLevel(logging.WARNING)
 
 # Initialize the rich console
-console = Console()
+console = Console(no_color=bool(getattr(cli_args, "no_color", False)))
 
-# --- CLI Colors ---
-COLOR_RED = '\033[91m'
-COLOR_BLUE = '\033[94m'
-COLOR_YELLOW = '\033[93m'
-COLOR_BRIGHT_GREEN = '\033[92m'
-COLOR_DARK_GREEN = '\033[32m'
-COLOR_ORANGE = '\033[38;5;208m' # ANSI 256-color orange
-COLOR_DIM = '\033[2m'   # Dim text for "thinking"
-COLOR_RESET = '\033[0m'
-COLOR_CYAN = '\033[96m'
+# --- CLI Colors (enabled by default; disabled when --no-color is passed) ---
+if getattr(cli_args, "no_color", False):
+    COLOR_RED = ''
+    COLOR_BLUE = ''
+    COLOR_YELLOW = ''
+    COLOR_BRIGHT_GREEN = ''
+    COLOR_DARK_GREEN = ''
+    COLOR_ORANGE = ''
+    COLOR_DIM = ''
+    COLOR_RESET = ''
+    COLOR_CYAN = ''
+else:
+    COLOR_RED = '\033[91m'
+    COLOR_BLUE = '\033[94m'
+    COLOR_YELLOW = '\033[93m'
+    COLOR_BRIGHT_GREEN = '\033[92m'
+    COLOR_DARK_GREEN = '\033[32m'
+    COLOR_ORANGE = '\033[38;5;208m' # ANSI 256-color orange
+    COLOR_DIM = '\033[2m'   # Dim text for "thinking"
+    COLOR_RESET = '\033[0m'
+    COLOR_CYAN = '\033[96m'
 
 # --- LLM setups ---
 tokenizer = tiktoken.get_encoding("cl100k_base")
@@ -157,20 +190,151 @@ if config.SESSION_ID:
 else:
     active_session = f"Session_ID_{timestamp}"
 
-SESSION_DIR = os.path.realpath(os.path.abspath(f"./sessions/{active_session}"))
+SESSION_RAW_PATH = os.path.abspath(f"./sessions/{active_session}")
+if os.path.islink(os.path.abspath("./sessions")) or os.path.islink(SESSION_RAW_PATH):
+    raise PermissionError(f"Symlink detected on session root '{SESSION_RAW_PATH}'. Refusing to start.")
+SESSION_DIR = os.path.realpath(SESSION_RAW_PATH)
+HOST_STATE_DIR = os.path.realpath(os.path.abspath("./sessions/.host_state"))
 is_resuming = os.path.exists(SESSION_DIR)
 
-# Build the isolated folder structure
+
+def _assert_safe_session_path(target_path: str, base_dir: str = SESSION_DIR) -> str:
+    """Validates that target_path and every path prefix from base_dir down to target_path
+    are free of symlinks and resolve strictly inside base_dir. Raises PermissionError otherwise."""
+    if not target_path:
+        raise PermissionError("Empty target path rejected.")
+    abs_base = os.path.abspath(base_dir)
+    if os.path.islink(abs_base):
+        raise PermissionError(f"Base directory '{abs_base}' cannot be a symlink.")
+    real_base = os.path.realpath(abs_base)
+
+    abs_target = os.path.abspath(target_path)
+    try:
+        rel_part = os.path.relpath(abs_target, abs_base)
+    except ValueError as exc:
+        raise PermissionError(f"Path '{abs_target}' escapes base '{abs_base}': {exc}") from exc
+
+    if rel_part == ".." or rel_part.startswith(f"..{os.sep}"):
+        raise PermissionError(f"Path traversal detected for '{target_path}' outside '{base_dir}'.")
+
+    if rel_part != ".":
+        cur = abs_base
+        for segment in rel_part.split(os.sep):
+            cur = os.path.join(cur, segment)
+            if os.path.islink(cur):
+                raise PermissionError(f"Symlink component blocked on host path: '{cur}'.")
+
+    real_target = os.path.realpath(abs_target)
+    if os.path.commonpath([real_target, real_base]) != real_base:
+        raise PermissionError(f"Resolved path '{real_target}' escapes '{real_base}'.")
+    return real_target
+
+
+def _safe_read_session_text(target_path: str, base_dir: str = SESSION_DIR, max_bytes: int = 262144, tail: bool = False):
+    """Reads text safely from a regular session file using O_NOFOLLOW | O_NONBLOCK and S_ISREG checks."""
+    safe_path = _assert_safe_session_path(target_path, base_dir)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(safe_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            if tail and st.st_size > max_bytes:
+                f.seek(st.st_size - max_bytes)
+            raw = f.read(max_bytes)
+        return raw.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _safe_atomic_write_session_text(target_path: str, text: str, base_dir: str = SESSION_DIR) -> str:
+    """Atomically writes UTF-8 text inside base_dir using O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW."""
+    safe_path = _assert_safe_session_path(target_path, base_dir)
+    parent_dir = os.path.dirname(safe_path)
+    _assert_safe_session_path(parent_dir, base_dir)
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{safe_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp_path, flags, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(text)
+        os.replace(tmp_path, safe_path)
+        return safe_path
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(tmp_path) and not os.path.islink(tmp_path):
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
+
+
+def _safe_append_session_text(target_path: str, text: str, base_dir: str = SESSION_DIR) -> None:
+    """Safely appends text to a regular file inside base_dir with O_NOFOLLOW | O_NONBLOCK and S_ISREG checks."""
+    safe_path = _assert_safe_session_path(target_path, base_dir)
+    parent_dir = os.path.dirname(safe_path)
+    _assert_safe_session_path(parent_dir, base_dir)
+    os.makedirs(parent_dir, exist_ok=True)
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(safe_path, flags, 0o644)
+    except OSError as exc:
+        raise PermissionError(f"Refusing non-regular or unsafe append target '{safe_path}': {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Non-regular file rejected for append: '{safe_path}'.")
+        payload = text.encode("utf-8", errors="replace")
+        with os.fdopen(fd, "ab") as f:
+            fd = -1
+            f.write(payload)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+# Build the isolated folder structure (validating no symlinked parent exists on resume)
+os.makedirs(SESSION_DIR, exist_ok=True)
 for folder in [
     "logs", "tools", "histories", "histories/tool_outputs", "memories",
     "state", "state/rest_calls", "state/reports", "state/failures", "state/jobs",
     "sandbox", "outputs", "archive", "skills", "custom_packages"
 ]:
-    os.makedirs(f"{SESSION_DIR}/{folder}", exist_ok=True)
+    safe_folder = _assert_safe_session_path(os.path.join(SESSION_DIR, folder), SESSION_DIR)
+    os.makedirs(safe_folder, exist_ok=True)
 
-# Build the isolated folder structure for input/output and host skills folders
+# Build the isolated folder structure for input/output, host skills, and host-only state
 os.makedirs(config.HOST_INPUT_DIR, exist_ok=True)
 os.makedirs(config.HOST_SKILLS_DIR, exist_ok=True)
+os.makedirs(HOST_STATE_DIR, exist_ok=True)
 
 # --- Pixi environment already baked into the podman container! ---
 
@@ -178,22 +342,258 @@ os.makedirs(config.HOST_SKILLS_DIR, exist_ok=True)
 LOG_FILE = f"{SESSION_DIR}/logs/chat_log_{timestamp}.txt"
 CURRENT_HISTORY_FILE = f"{SESSION_DIR}/state/current_history.json"
 ACTIVE_SKILLS_FILE = f"{SESSION_DIR}/state/active_skills.json"
+HOST_MCP_STATE_FILE = os.path.join(HOST_STATE_DIR, f"{active_session}_active_mcp_servers.json")
+
+
+def _strip_url_userinfo(raw_str: str) -> str:
+    """Strips embedded username/password userinfo from http(s) URL strings."""
+    if not isinstance(raw_str, str):
+        return raw_str
+    stripped = raw_str.strip()
+    if not stripped.lower().startswith(("http://", "https://")):
+        return raw_str
+    try:
+        parsed = urllib.parse.urlparse(stripped)
+        if parsed.username is None and parsed.password is None:
+            return raw_str
+        host_part = parsed.hostname or ""
+        if ":" in host_part and not host_part.startswith("["):
+            host_part = f"[{host_part}]"
+        try:
+            port_part = f":{parsed.port}" if parsed.port is not None else ""
+        except ValueError:
+            port_part = ""
+        new_netloc = f"{host_part}{port_part}"
+        return urllib.parse.urlunparse(parsed._replace(netloc=new_netloc))
+    except Exception:
+        return raw_str
+
+
+def _redact_sensitive_keys(obj):
+    """Recursively redacts non-placeholder credential/secret/token/auth header values and URL userinfo in llm_config dicts."""
+    safe_placeholders = ("sk-sandbox-fake-key", "Ollama", "EMPTY", "none", "")
+    exact_sensitive = {
+        "api_key", "default_api_key", "authorization", "token",
+        "secret", "password", "x-api-key", "x_api_key",
+    }
+    substrings = ("api_key", "apikey", "secret", "token", "password", "authorization")
+    if isinstance(obj, dict):
+        cleaned = {}
+        for k, v in obj.items():
+            k_low = str(k).lower().strip()
+            is_sensitive_key = (k_low in exact_sensitive) or any(sub in k_low for sub in substrings)
+            if is_sensitive_key and isinstance(v, str):
+                cleaned[k] = v if v in safe_placeholders else "sk-redacted-host-key"
+            else:
+                cleaned[k] = _redact_sensitive_keys(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_redact_sensitive_keys(item) for item in obj]
+    if isinstance(obj, str):
+        return _strip_url_userinfo(obj)
+    return copy.deepcopy(obj)
+
+
+def _prepare_sanitized_llm_config() -> str:
+    """Creates a serialized, sanitized copy of llm_config.py in HOST_STATE_DIR for container
+    mounting, redacting any non-placeholder API keys across all profiles regardless of nesting depth
+    or base URL. Fails closed on error instead of mounting the raw host file."""
+    import llm_config as host_llm_config
+
+    dst_path = os.path.join(HOST_STATE_DIR, f"{active_session}_llm_config.py")
+    tmp_path = f"{dst_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+
+    sanitized_profiles = _redact_sensitive_keys(getattr(host_llm_config, "LLM_PROFILES", []))
+    sanitized_emb = _redact_sensitive_keys(getattr(host_llm_config, "EMBEDDING_CONFIG", {}))
+    sanitized_aux = _redact_sensitive_keys(getattr(host_llm_config, "AUXILIARY_ENDPOINTS", {}))
+    sanitized_decider = _redact_sensitive_keys(getattr(host_llm_config, "DECIDER_CONFIG", {}))
+    sanitized_ports = list(getattr(host_llm_config, "WHITELISTED_HOST_PORTS", []))
+
+    lines = [
+        '"""Sanitized llm_config.py generated on the host by smrtk.py for read-only container mount."""\n',
+        f"ACTIVE_BRAIN_PROFILE = {int(getattr(host_llm_config, 'ACTIVE_BRAIN_PROFILE', 0))}\n",
+        f"ACTIVE_CODER_PROFILE = {int(getattr(host_llm_config, 'ACTIVE_CODER_PROFILE', 1))}\n",
+        f"ACTIVE_SUMMARIZER_PROFILE = {int(getattr(host_llm_config, 'ACTIVE_SUMMARIZER_PROFILE', 1))}\n",
+        f"ACTIVE_ADVISER_PROFILE = {int(getattr(host_llm_config, 'ACTIVE_ADVISER_PROFILE', 1))}\n",
+        f"ACTIVE_ANALYST_PROFILE = {int(getattr(host_llm_config, 'ACTIVE_ANALYST_PROFILE', 1))}\n",
+        f"ACTIVE_ARCHITECT_PROFILE = {int(getattr(host_llm_config, 'ACTIVE_ARCHITECT_PROFILE', 1))}\n\n",
+        f"EMBEDDING_CONFIG = {pprint.pformat(sanitized_emb, indent=4, width=100, sort_dicts=False)}\n\n",
+        f"DEFAULT_AUXILIARY_ENDPOINT = {repr(getattr(host_llm_config, 'DEFAULT_AUXILIARY_ENDPOINT', 'ollama'))}\n\n",
+        f"AUXILIARY_ENDPOINTS = {pprint.pformat(sanitized_aux, indent=4, width=100, sort_dicts=False)}\n\n",
+        f"DECIDER_CONFIG = {pprint.pformat(sanitized_decider, indent=4, width=100, sort_dicts=False)}\n\n",
+        f"WHITELISTED_HOST_PORTS = {pprint.pformat(sanitized_ports, indent=4, width=100)}\n\n",
+        f"LLM_PROFILES = {pprint.pformat(sanitized_profiles, indent=4, width=100, sort_dicts=False)}\n",
+    ]
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    os.replace(tmp_path, dst_path)
+    return dst_path
+
+
+def _get_wsl_gateway_bind_ip() -> str:
+    """Discovers the WSL2/host private IPv4 address reachable from Podman's slirp4netns
+    (preferring 10.255.255.254 on lo, or a private RFC1918/link-local interface IP unless
+    SMRTK_ALLOW_PUBLIC_BRIDGE=1 is set)."""
+    import socket as _socket
+
+    allow_public = os.environ.get("SMRTK_ALLOW_PUBLIC_BRIDGE") == "1"
+    candidates = ["10.255.255.254"]
+    for ip_bin in ("ip", "/sbin/ip", "/usr/sbin/ip", "/bin/ip"):
+        try:
+            res = subprocess.run(
+                [ip_bin, "-4", "-o", "addr", "show"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                for m in re.finditer(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})/", res.stdout):
+                    ip_addr = m.group(1)
+                    if ip_addr.startswith("127.") or ip_addr == "0.0.0.0" or ip_addr in candidates:
+                        continue
+                    try:
+                        ip_obj = ipaddress.ip_address(ip_addr)
+                    except ValueError:
+                        continue
+                    if not (ip_obj.is_private or ip_obj.is_link_local) and not allow_public:
+                        continue
+                    candidates.append(ip_addr)
+                break
+        except Exception:
+            continue
+
+    for c in candidates:
+        s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        try:
+            s.bind((c, 0))
+            if c != "10.255.255.254":
+                sys.stderr.write(
+                    f"[SYSTEM SECURITY NOTICE: Host-port bridge falling back to non-loopback private IP '{c}' "
+                    f"(10.255.255.254 unavailable). Ensure host firewall restricts external access to ephemeral bridge ports.]\n"
+                )
+            return c
+        except OSError:
+            continue
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    sys.stderr.write("[SYSTEM SECURITY NOTICE: No safe private host-bridge IP available; disabling host-port bridges.]\n")
+    return ""
+
+
+async def _pipe_tcp_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, idle_timeout: float = 1800.0):
+    try:
+        while True:
+            data = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def _start_whitelisted_host_port_bridges() -> tuple[list, str, str]:
+    """Starts lightweight asyncio TCP forwarders on ephemeral ports on the WSL2 host gateway IP
+    (e.g., 10.255.255.254:<ephemeral_port> -> 127.0.0.1:<target_port>) for each port in
+    config.WHITELISTED_HOST_PORTS. Using ephemeral host bridge ports avoids WSL2 kernel
+    inet_bind EADDRINUSE conflicts when a Windows 11 process (like ssh.exe) already holds
+    <target_port> on Windows. Returns (servers, gateway_ip, bridge_map_str)."""
+    servers = []
+    bridge_pairs = []
+    raw_ports = getattr(config, "WHITELISTED_HOST_PORTS", []) or []
+    gateway_ip = _get_wsl_gateway_bind_ip()
+    if not raw_ports or not gateway_ip:
+        return servers, gateway_ip, ""
+
+    conn_sem = asyncio.Semaphore(64)
+
+    for p in raw_ports:
+        try:
+            port = int(p)
+        except (ValueError, TypeError):
+            continue
+        # Never bridge unauthenticated ChimeraX REST port or invalid ports
+        if port <= 0 or port > 65535 or port == 21049:
+            continue
+
+        def _make_handler(target_port: int):
+            allowed_peers = {"127.0.0.1", "::1", gateway_ip}
+
+            async def _handle_client(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
+                peername = client_writer.get_extra_info("peername")
+                peer_ip = peername[0] if isinstance(peername, tuple) and peername else ""
+                if peer_ip not in allowed_peers:
+                    try:
+                        client_writer.close()
+                        await client_writer.wait_closed()
+                    except Exception:
+                        pass
+                    return
+                if conn_sem.locked():
+                    try:
+                        client_writer.close()
+                        await client_writer.wait_closed()
+                    except Exception:
+                        pass
+                    return
+                async with conn_sem:
+                    try:
+                        up_reader, up_writer = await asyncio.wait_for(
+                            asyncio.open_connection("127.0.0.1", target_port),
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        try:
+                            client_writer.close()
+                            await client_writer.wait_closed()
+                        except Exception:
+                            pass
+                        return
+                    await asyncio.gather(
+                        _pipe_tcp_stream(client_reader, up_writer),
+                        _pipe_tcp_stream(up_reader, client_writer),
+                        return_exceptions=True,
+                    )
+            return _handle_client
+
+        handler = _make_handler(port)
+        try:
+            srv = await asyncio.start_server(handler, host=gateway_ip, port=0)
+            if srv.sockets:
+                ephemeral_port = srv.sockets[0].getsockname()[1]
+                servers.append(srv)
+                bridge_pairs.append(f"{port}:{ephemeral_port}")
+            else:
+                srv.close()
+        except Exception:
+            continue
+
+    return servers, gateway_ip, ",".join(bridge_pairs)
 
 
 def load_active_skills_state():
-    if os.path.exists(ACTIVE_SKILLS_FILE):
-        try:
-            with open(ACTIVE_SKILLS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
+    try:
+        raw = _safe_read_session_text(ACTIVE_SKILLS_FILE, SESSION_DIR, max_bytes=2 * 1024 * 1024)
+        if raw is not None:
+            return json.loads(raw)
+    except Exception:
+        return {}
     return {}
 
 
 def save_active_skills_state(state_data):
     try:
-        with open(ACTIVE_SKILLS_FILE, "w", encoding="utf-8") as f:
-            json.dump(state_data, f, indent=2)
+        _safe_atomic_write_session_text(ACTIVE_SKILLS_FILE, json.dumps(state_data, indent=2), SESSION_DIR)
     except Exception:
         pass
 
@@ -230,6 +630,130 @@ def discover_host_skills():
     return discovered
 
 
+def _safe_rmtree_dirfd(dir_fd: int):
+    """Fallback dir_fd + O_NOFOLLOW recursive remover when shutil.rmtree.avoids_symlink_attacks is False."""
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for name in names:
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+            try:
+                _safe_rmtree_dirfd(sub_fd)
+            finally:
+                os.close(sub_fd)
+            os.rmdir(name, dir_fd=dir_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def _safe_rmtree_no_follow(target_dir: str, base_dir: str):
+    """Safely removes a directory or symlink inside base_dir without following symlinks (dir_fd-safe)."""
+    abs_base = os.path.abspath(base_dir)
+    if os.path.islink(abs_base):
+        raise PermissionError(f"Base directory '{abs_base}' cannot be a symlink.")
+    real_base = os.path.realpath(abs_base)
+
+    abs_target = os.path.abspath(target_dir)
+    parent_dir = os.path.dirname(abs_target)
+    _assert_safe_session_path(parent_dir, real_base)
+
+    if os.path.islink(abs_target):
+        os.unlink(abs_target)
+        return
+    if not os.path.lexists(abs_target):
+        return
+    _assert_safe_session_path(abs_target, real_base)
+    if not os.path.isdir(abs_target):
+        os.unlink(abs_target)
+        return
+
+    if getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        shutil.rmtree(abs_target)
+    else:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        tfd = os.open(abs_target, dir_flags)
+        try:
+            _safe_rmtree_dirfd(tfd)
+        finally:
+            os.close(tfd)
+        os.rmdir(abs_target)
+
+
+def _safe_copy_tree_staged(src_dir: str, dst_path: str, base_dir: str):
+    """Copies src_dir into an isolated staging directory and atomically places it at dst_path
+    using O_NOFOLLOW | O_EXCL | O_CREAT writes and refusing any symlinks on source or destination."""
+    real_base = os.path.realpath(os.path.abspath(base_dir))
+    abs_dst = os.path.abspath(dst_path)
+    dst_parent = _assert_safe_session_path(os.path.dirname(abs_dst), real_base)
+
+    # Validate src_dir contains no symlinks
+    real_src = os.path.realpath(src_dir)
+    for dirpath, dirnames, filenames in os.walk(real_src, followlinks=False):
+        if os.path.islink(dirpath):
+            raise PermissionError(f"Symlink directory blocked in skill source: '{dirpath}'.")
+        for entry in list(dirnames) + list(filenames):
+            full_entry = os.path.join(dirpath, entry)
+            if os.path.islink(full_entry):
+                raise PermissionError(f"Symlink blocked in skill source: '{full_entry}'.")
+
+    stage_dir = tempfile.mkdtemp(prefix=".skill_stage_", dir=dst_parent)
+    os.chmod(stage_dir, 0o755)
+    try:
+        for dirpath, dirnames, filenames in os.walk(real_src, followlinks=False):
+            rel = os.path.relpath(dirpath, real_src)
+            cur_dst_dir = stage_dir if rel == "." else os.path.join(stage_dir, rel)
+            if rel != ".":
+                os.makedirs(cur_dst_dir, exist_ok=True)
+            for fname in filenames:
+                src_file = os.path.join(dirpath, fname)
+                dst_file = os.path.join(cur_dst_dir, fname)
+                src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                sfd = os.open(src_file, src_flags)
+                try:
+                    st = os.fstat(sfd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise PermissionError(f"Non-regular file blocked in skill source: '{src_file}'.")
+                    mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                    with os.fdopen(sfd, "rb") as sf:
+                        sfd = -1
+                        dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                        dfd = os.open(dst_file, dst_flags, mode)
+                        try:
+                            with os.fdopen(dfd, "wb") as df:
+                                dfd = -1
+                                shutil.copyfileobj(sf, df, length=65536)
+                        finally:
+                            if dfd >= 0:
+                                try:
+                                    os.close(dfd)
+                                except OSError:
+                                    pass
+                finally:
+                    if sfd >= 0:
+                        try:
+                            os.close(sfd)
+                        except OSError:
+                            pass
+
+        if os.path.lexists(abs_dst):
+            _safe_rmtree_no_follow(abs_dst, real_base)
+        os.rename(stage_dir, abs_dst)
+    except Exception:
+        try:
+            if os.path.lexists(stage_dir):
+                _safe_rmtree_no_follow(stage_dir, real_base)
+        except Exception:
+            pass
+        raise
+
+
 def install_host_skills(targets_str: str, verbose: bool = True):
     """Copies matching skill packs or individual skills from host ./skills into SESSION_DIR/skills."""
     host_skills = discover_host_skills()
@@ -261,22 +785,23 @@ def install_host_skills(targets_str: str, verbose: bool = True):
     if not matched:
         return [], unmatched
 
-    skills_dir = os.path.join(SESSION_DIR, "skills")
+    skills_dir = _assert_safe_session_path(os.path.join(SESSION_DIR, "skills"), SESSION_DIR)
     os.makedirs(skills_dir, exist_ok=True)
-    state_data = load_active_skills_state()
     installed = []
+    with _SKILLS_STATE_LOCK:
+        state_data = load_active_skills_state()
+        for s in matched:
+            safe_name = os.path.basename(s["name"].strip())
+            raw_dst_path = os.path.join(skills_dir, safe_name)
+            _safe_copy_tree_staged(s["abs_path"], raw_dst_path, skills_dir)
+            state_data[s["name"]] = {
+                "pack": s["pack"],
+                "rel_path": s["rel_path"],
+                "loaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            installed.append(s)
 
-    for s in matched:
-        dst_path = os.path.join(skills_dir, s["name"])
-        shutil.copytree(s["abs_path"], dst_path, dirs_exist_ok=True, symlinks=False)
-        state_data[s["name"]] = {
-            "pack": s["pack"],
-            "rel_path": s["rel_path"],
-            "loaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        installed.append(s)
-
-    save_active_skills_state(state_data)
+        save_active_skills_state(state_data)
     if verbose and config.VERBOSITY_MODE != "silent" and installed:
         names_str = ", ".join(f"{s['name']} ({s['pack']})" for s in installed)
         print(f"\n{COLOR_BRIGHT_GREEN}[SKILLS SYSTEM: Copied {len(installed)} skill(s) into session workspace: {names_str}]{COLOR_RESET}")
@@ -285,79 +810,106 @@ def install_host_skills(targets_str: str, verbose: bool = True):
 
 def uninstall_session_skills(targets_str: str, verbose: bool = True):
     """Removes matching skills or skill packs from SESSION_DIR/skills (host ./skills stays untouched)."""
-    skills_dir = os.path.join(SESSION_DIR, "skills")
+    try:
+        skills_dir = _assert_safe_session_path(os.path.join(SESSION_DIR, "skills"), SESSION_DIR)
+    except PermissionError:
+        return [], [targets_str]
     if not os.path.exists(skills_dir):
         return [], [targets_str]
 
-    state_data = load_active_skills_state()
-    installed_names = sorted(
-        item for item in os.listdir(skills_dir)
-        if os.path.exists(os.path.join(skills_dir, item, "SKILL.md"))
-    )
     raw_targets = [t.strip().strip("/") for t in targets_str.split(",") if t.strip().strip("/")]
-    to_remove = []
-    unmatched = []
+    with _SKILLS_STATE_LOCK:
+        state_data = load_active_skills_state()
+        installed_names = sorted(
+            item for item in os.listdir(skills_dir)
+            if not os.path.islink(os.path.join(skills_dir, item))
+            and os.path.exists(os.path.join(skills_dir, item, "SKILL.md"))
+            and not os.path.islink(os.path.join(skills_dir, item, "SKILL.md"))
+        )
+        to_remove = []
+        unmatched = []
 
-    for t in raw_targets:
-        q = t.lower()
-        found_for_t = False
-        for s_name in installed_names:
-            meta = state_data.get(s_name, {})
-            rel_l = meta.get("rel_path", s_name).lower()
-            pack_l = meta.get("pack", "").lower()
-            name_l = s_name.lower()
-            if (
-                q == "all"
-                or name_l == q
-                or f"/{q}/" in f"/{rel_l}/"
-                or (pack_l and f"/{q}/" in f"/{pack_l}/")
-            ):
-                found_for_t = True
-                if s_name not in to_remove:
-                    to_remove.append(s_name)
-        if not found_for_t:
-            unmatched.append(t)
+        for t in raw_targets:
+            q = t.lower()
+            found_for_t = False
+            for s_name in installed_names:
+                meta = state_data.get(s_name, {})
+                rel_l = meta.get("rel_path", s_name).lower()
+                pack_l = meta.get("pack", "").lower()
+                name_l = s_name.lower()
+                if (
+                    q == "all"
+                    or name_l == q
+                    or f"/{q}/" in f"/{rel_l}/"
+                    or (pack_l and f"/{q}/" in f"/{pack_l}/")
+                ):
+                    found_for_t = True
+                    if s_name not in to_remove:
+                        to_remove.append(s_name)
+            if not found_for_t:
+                unmatched.append(t)
 
-    removed = []
-    for s_name in to_remove:
-        target_dir = os.path.realpath(os.path.join(skills_dir, s_name))
-        if os.path.commonpath([target_dir, SESSION_DIR]) == SESSION_DIR and os.path.exists(target_dir):
-            shutil.rmtree(target_dir)
-            state_data.pop(s_name, None)
-            removed.append(s_name)
+        removed = []
+        for s_name in to_remove:
+            try:
+                raw_target = os.path.join(skills_dir, os.path.basename(s_name))
+                _safe_rmtree_no_follow(raw_target, skills_dir)
+                state_data.pop(s_name, None)
+                removed.append(s_name)
+            except Exception:
+                continue
 
-    save_active_skills_state(state_data)
+        save_active_skills_state(state_data)
     if verbose and config.VERBOSITY_MODE != "silent" and removed:
         print(f"\n{COLOR_YELLOW}[SKILLS SYSTEM: Unloaded {len(removed)} skill(s) from session workspace: {', '.join(removed)}]{COLOR_RESET}")
     return removed, unmatched
 
 
 def save_session_skill_to_host(skill_name: str, pack_subpath: str):
-    """Copies a session skill from SESSION_DIR/skills/<skill_name> into host ./skills/<pack_subpath>/<skill_name>."""
+    """Copies a session skill from SESSION_DIR/skills/<skill_name> into host ./skills/<pack_subpath>/<skill_name>
+    after rejecting any symlinks at the skill root or anywhere inside its directory tree."""
     safe_skill = os.path.basename(skill_name.strip())
-    src_dir = os.path.realpath(os.path.join(SESSION_DIR, "skills", safe_skill))
-    if os.path.commonpath([src_dir, SESSION_DIR]) != SESSION_DIR or not os.path.exists(os.path.join(src_dir, "SKILL.md")):
+    session_skills_dir = _assert_safe_session_path(os.path.join(SESSION_DIR, "skills"), SESSION_DIR)
+    raw_src_dir = os.path.join(session_skills_dir, safe_skill)
+    try:
+        src_dir = _assert_safe_session_path(raw_src_dir, session_skills_dir)
+    except PermissionError as exc:
+        return False, f"Security block: {exc}"
+
+    if not os.path.exists(os.path.join(src_dir, "SKILL.md")):
         return False, f"Skill '{safe_skill}' not found in current session (/app/workspace/skills)."
 
+    # Walk the entire skill folder without following symlinks and reject any symlink inside
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        if os.path.islink(dirpath):
+            return False, f"Security block: symlinks are forbidden inside exported skills ('{os.path.relpath(dirpath, src_dir)}')."
+        for entry in list(dirnames) + list(filenames):
+            full_entry = os.path.join(dirpath, entry)
+            if os.path.islink(full_entry):
+                return False, f"Security block: symlink '{entry}' is forbidden inside skills exported to the host."
+
     clean_pack = os.path.normpath(pack_subpath.strip().strip("/")).replace("\\", "/")
-    if not clean_pack or clean_pack.startswith(".."):
+    if not clean_pack or clean_pack == "." or clean_pack.startswith(".."):
         return False, f"Invalid pack path '{pack_subpath}'."
 
     host_root = os.path.realpath(config.HOST_SKILLS_DIR)
-    dst_dir = os.path.realpath(os.path.join(host_root, clean_pack, safe_skill))
-    if os.path.commonpath([dst_dir, host_root]) != host_root:
-        return False, f"Invalid destination path '{pack_subpath}'."
+    raw_dst_dir = os.path.join(host_root, clean_pack, safe_skill)
+    try:
+        dst_parent = _assert_safe_session_path(os.path.dirname(raw_dst_dir), host_root)
+        os.makedirs(dst_parent, exist_ok=True)
+        _safe_copy_tree_staged(src_dir, raw_dst_dir, host_root)
+    except PermissionError as exc:
+        return False, f"Invalid destination path '{pack_subpath}': {exc}"
 
-    os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
-    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True, symlinks=False)
     rel_path = f"{clean_pack}/{safe_skill}"
-    state_data = load_active_skills_state()
-    state_data[safe_skill] = {
-        "pack": clean_pack,
-        "rel_path": rel_path,
-        "loaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    save_active_skills_state(state_data)
+    with _SKILLS_STATE_LOCK:
+        state_data = load_active_skills_state()
+        state_data[safe_skill] = {
+            "pack": clean_pack,
+            "rel_path": rel_path,
+            "loaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        save_active_skills_state(state_data)
     return True, rel_path
 
 
@@ -367,24 +919,18 @@ def build_skills_menu():
     mounted_names = set()
     menu_lines = ["AVAILABLE SKILLS MENU (Mounted in /app/workspace/skills — call `load_skill(skill_name)` to read full instructions):"]
 
-    if os.path.exists(skills_dir):
+    if os.path.exists(skills_dir) and not os.path.islink(skills_dir):
         for item in sorted(os.listdir(skills_dir)):
             skill_path = os.path.join(skills_dir, item, "SKILL.md")
-            # HOST PROTECTION: Reject symlinks pointing outside SESSION_DIR
+            # HOST PROTECTION: Read safely with O_NOFOLLOW | O_NONBLOCK and S_ISREG checks
             try:
-                if os.path.commonpath([os.path.realpath(skill_path), SESSION_DIR]) != SESSION_DIR:
-                    continue
-            except Exception:
-                continue
-            if os.path.exists(skill_path):
-                try:
-                    with open(skill_path, "r", encoding="utf-8") as f:
-                        content = f.read()
+                content = _safe_read_session_text(skill_path, SESSION_DIR, max_bytes=131072)
+                if content is not None:
                     description = config.extract_skill_description(content)
                     menu_lines.append(f"- {item}: {description}")
                     mounted_names.add(item)
-                except Exception:
-                    pass
+            except Exception:
+                continue
 
     if len(menu_lines) == 1:
         menu_lines.append("- None currently mounted in session. Use `manage_skills` to mount host packs, or `create_skill` to build new ones.")
@@ -406,58 +952,120 @@ def build_skills_menu():
 
 
 # --- STATE MANAGEMENT HELPERS ---
+def build_system_prompt():
+    """Constructs the Brain system prompt, appending unattended-mode rules when -x is active."""
+    skills_menu = build_skills_menu()
+    unattended_note = (
+        "\n\n=== UNATTENDED BATCH MODE (-x) ===\n"
+        "You are running in unattended headless/subagent mode (-x) with no interactive human at the console. "
+        "Do NOT stop tool execution to ask clarifying questions or request permission to continue. "
+        "If you encounter ambiguity or bottlenecks, consult `consult_adviser`, make the best autonomous scientific/engineering decision, "
+        "document your assumptions in the final output, and drive all deliverables to 100% completion."
+    ) if getattr(cli_args, "exit", False) else ""
+    return f"{config.SYSTEM_PROMPTS['brain']}{unattended_note}\n\n{skills_menu}"
+
 def load_history():
     """Loads the true state of the brain from the hard drive."""
-    skills_menu = build_skills_menu()
-    system_prompt = f"{config.SYSTEM_PROMPTS['brain']}\n\n{skills_menu}"
+    system_prompt = build_system_prompt()
     
-    # HOST PROTECTION: Reject if CURRENT_HISTORY_FILE points outside SESSION_DIR
+    # HOST PROTECTION: Reject if CURRENT_HISTORY_FILE or any parent is a symlink or outside SESSION_DIR
     try:
-        if os.path.commonpath([os.path.realpath(CURRENT_HISTORY_FILE), SESSION_DIR]) != SESSION_DIR:
-            init_state = [{"role": "system", "content": system_prompt}]
-            save_history(init_state)
-            return init_state
+        safe_hist = _assert_safe_session_path(CURRENT_HISTORY_FILE, SESSION_DIR)
     except Exception:
-        pass
+        return [{"role": "system", "content": system_prompt}]
 
-    if not os.path.exists(CURRENT_HISTORY_FILE):
+    if not os.path.exists(safe_hist):
         init_state = [{"role": "system", "content": system_prompt}]
         save_history(init_state)
         return init_state
-        
-    with open(CURRENT_HISTORY_FILE, "r") as f: 
-        messages = json.load(f)
-        
+
+    raw_hist = _safe_read_session_text(safe_hist, SESSION_DIR, max_bytes=32 * 1024 * 1024)
+    if raw_hist is None:
+        return [{"role": "system", "content": system_prompt}]
+    messages = json.loads(raw_hist)
+
     if messages and messages[0]["role"] == "system":
         messages[0]["content"] = system_prompt
-        
+
     return messages
 
 def save_history(messages):
-    """Saves the active history. Strips thinking tokens using atomic writes."""
+    """Saves the active history. Strips thinking tokens using fd-safe atomic writes."""
     clean_messages = []
     for msg in messages:
         clean_msg = copy.deepcopy(msg)
         clean_msg.pop("reasoning_content", None)
         clean_messages.append(clean_msg)
-        
-    # 1. Write to a temporary file
-    temp_path = f"{CURRENT_HISTORY_FILE}.{os.getpid()}.tmp"
-    with open(temp_path, "w", encoding="utf-8") as f: 
-        json.dump(clean_messages, f, indent=4)
-        
-    # 2. Atomically swap it
-    os.replace(temp_path, CURRENT_HISTORY_FILE)
+
+    _safe_atomic_write_session_text(CURRENT_HISTORY_FILE, json.dumps(clean_messages, indent=4), SESSION_DIR)
 
 
-def _container_to_host_path(cpath: str) -> str:
-    """Translates a container /app/workspace/... path to its host SESSION_DIR equivalent."""
-    if not cpath:
+def reconcile_dangling_tool_calls(messages: list, notice: str) -> bool:
+    """Appends synthetic tool responses for any trailing assistant tool_calls lacking matching role='tool' entries."""
+    if not messages:
+        return False
+    reconciled = False
+    for idx in range(len(messages) - 1, -1, -1):
+        role = messages[idx].get("role")
+        if role == "tool":
+            continue
+        if role == "assistant":
+            tcs = messages[idx].get("tool_calls") or []
+            if tcs:
+                answered_ids = {m.get("tool_call_id") for m in messages[idx + 1:] if m.get("role") == "tool"}
+                for pos, tc in enumerate(tcs):
+                    tc_id = tc.get("id")
+                    if not tc_id:
+                        tc_id = f"call_reconciled_{idx}_{pos}"
+                        tc["id"] = tc_id
+                        reconciled = True
+                    if tc_id not in answered_ids:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": tc.get("function", {}).get("name", "unknown"),
+                            "content": notice,
+                        })
+                        reconciled = True
+            break
+        break
+    return reconciled
+
+
+def _container_to_host_path(cpath: str, required_prefix: str = "/app/workspace/state/jobs/") -> str:
+    """Translates a container /app/workspace/state/jobs/... path to its host SESSION_DIR equivalent,
+    strictly rejecting non-workspace paths, '..' traversal, and symlinks at every level from SESSION_DIR."""
+    if not cpath or not isinstance(cpath, str):
         return ""
-    if cpath.startswith("/app/workspace/"):
-        rel = cpath[len("/app/workspace/"):]
-        return os.path.join(SESSION_DIR, rel)
-    return cpath
+    if not required_prefix or not cpath.startswith(required_prefix):
+        return ""
+    rel = cpath[len("/app/workspace/"):]
+    candidate = os.path.join(SESSION_DIR, rel)
+    required_host_root = os.path.join(SESSION_DIR, required_prefix[len("/app/workspace/"):].rstrip("/"))
+    try:
+        # Validate every intermediate parent starting from SESSION_DIR as well as the prefix root
+        _assert_safe_session_path(candidate, SESSION_DIR)
+        return _assert_safe_session_path(candidate, required_host_root)
+    except Exception:
+        return ""
+
+
+def _reconcile_stale_bg_jobs_on_host(state_dir: str) -> None:
+    """Marks any leftover 'running' entries in bg_jobs.json as failed before booting a fresh sandbox container."""
+    def _mut(data):
+        now_ts = time.time()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for jinfo in data.get("jobs", {}).values():
+            if jinfo.get("status") == "running":
+                jinfo["status"] = "failed"
+                if jinfo.get("exit_code") is None:
+                    jinfo["exit_code"] = -1
+                jinfo["error"] = "Background job terminated because the sandbox container restarted or exited."
+                jinfo["end_time"] = now_str
+                jinfo["duration_seconds"] = round(now_ts - float(jinfo.get("start_epoch", now_ts)), 2)
+        return data
+
+    config.update_bg_jobs(state_dir, _mut)
 
 
 def harvest_background_jobs(messages: list) -> tuple[list, int, list]:
@@ -510,8 +1118,10 @@ def harvest_background_jobs(messages: list) -> tuple[list, int, list]:
                 log_text += f"--- SUBAGENT OUTPUT ---\n{full_out}\n\n"
             if tok_in or tok_out:
                 log_text += f"[Tokens: {tok_in} in | {tok_out} out (~{tok_think} thinking)]\n"
-            with open(LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(log_text.replace("\x00", ""))
+            try:
+                _safe_append_session_text(LOG_FILE, log_text.replace("\x00", ""), SESSION_DIR)
+            except PermissionError as sec_err:
+                sys.stderr.write(f"[SECURITY NOTICE: Skipped unsafe log append: {sec_err}]\n")
 
             # Only print to console if not already shown by manage_jobs(wait/status)
             if config.VERBOSITY_MODE == "detailed" and jid in notified_ids:
@@ -554,14 +1164,15 @@ def harvest_background_jobs(messages: list) -> tuple[list, int, list]:
             tail_preview = "(no output)"
             if host_log and os.path.exists(host_log):
                 try:
-                    with open(host_log, "r", encoding="utf-8", errors="replace") as lf:
-                        lines = lf.readlines()
-                    if len(lines) >= 4 and lines[0].startswith("=== BACKGROUND BASH JOB:"):
-                        lines = lines[4:]
-                    tail_str = "".join(lines[-25:])
-                    if len(tail_str) > 1500:
-                        tail_str = "... [truncated] ...\n" + tail_str[-1500:]
-                    tail_preview = tail_str.strip() or "(empty output)"
+                    raw_tail = _safe_read_session_text(host_log, SESSION_DIR, max_bytes=65536, tail=True)
+                    if raw_tail is not None:
+                        lines = raw_tail.splitlines(keepends=True)
+                        if len(lines) >= 4 and lines[0].startswith("=== BACKGROUND BASH JOB:"):
+                            lines = lines[4:]
+                        tail_str = "".join(lines[-25:])
+                        if len(tail_str) > 1500:
+                            tail_str = "... [truncated] ...\n" + tail_str[-1500:]
+                        tail_preview = tail_str.strip() or "(empty output)"
                 except Exception:
                     pass
             notice_msg = (
@@ -623,23 +1234,24 @@ def compact_historical_tool_outputs(messages, protect_recent: int = None, min_ch
             # Compute deterministic SHA1 digest for disk storage
             digest = hashlib.sha1(content.encode("utf-8", errors="replace")).hexdigest()[:16]
             rel_path = f"histories/tool_outputs/tool_output_{digest}.txt"
-            host_path = os.path.join(SESSION_DIR, rel_path)
+            host_path_raw = os.path.join(SESSION_DIR, rel_path)
             
-            # Save full verbatim output to disk safely
+            # Save full verbatim output to disk safely (O_NOFOLLOW | O_EXCL atomic write)
             try:
-                if not os.path.exists(host_path):
-                    os.makedirs(os.path.dirname(host_path), exist_ok=True)
-                    with open(host_path, "w", encoding="utf-8") as f:
-                        f.write(content)
+                host_path = _assert_safe_session_path(host_path_raw, SESSION_DIR)
+                if not os.path.lexists(host_path):
+                    _safe_atomic_write_session_text(host_path, content, SESSION_DIR)
             except Exception:
                 new_messages.append(msg)
                 continue
-                
+
             # Maintain disk manifest
             try:
-                if not manifest and os.path.exists(manifest_path):
-                    with open(manifest_path, "r", encoding="utf-8") as mf:
-                        manifest = json.load(mf)
+                safe_manifest = _assert_safe_session_path(manifest_path, SESSION_DIR)
+                if not manifest and os.path.exists(safe_manifest):
+                    raw_mf = _safe_read_session_text(safe_manifest, SESSION_DIR, max_bytes=16 * 1024 * 1024)
+                    if raw_mf is not None:
+                        manifest = json.loads(raw_mf)
                 entry_key = f"tool_output_{digest}"
                 if entry_key not in manifest:
                     manifest[entry_key] = {
@@ -695,10 +1307,7 @@ def compact_historical_tool_outputs(messages, protect_recent: int = None, min_ch
         
     if manifest_updated:
         try:
-            tmp_manifest = manifest_path + ".tmp"
-            with open(tmp_manifest, "w", encoding="utf-8") as mf:
-                json.dump(manifest, mf, indent=2)
-            os.replace(tmp_manifest, manifest_path)
+            _safe_atomic_write_session_text(manifest_path, json.dumps(manifest, indent=2), SESSION_DIR)
         except Exception:
             pass
             
@@ -788,8 +1397,10 @@ def log_event(role, content, usage=None, thinking=None, text_color=None, hide_co
         file_msg += f"[Tokens: {usage.prompt_tokens} in | {usage.completion_tokens} out{reasoning_str}]\n"
         
     file_msg = file_msg.replace("\x00", "")
-    with open(LOG_FILE, "a", encoding="utf-8") as f: 
-        f.write(file_msg)
+    try:
+        _safe_append_session_text(LOG_FILE, file_msg, SESSION_DIR)
+    except PermissionError as sec_err:
+        sys.stderr.write(f"[SECURITY NOTICE: Skipped unsafe log append: {sec_err}]\n")
 
     # 2. Console logging (Respects Verbosity)
     if config.VERBOSITY_MODE == "silent" or hide_console:
@@ -898,9 +1509,16 @@ async def run_chat():
         if unmatched_cli_skills and config.VERBOSITY_MODE != "silent":
             print(f"{COLOR_YELLOW}[SKILLS WARNING: Could not find host skill/pack for: {', '.join(unmatched_cli_skills)}]{COLOR_RESET}")
         
-    skills_menu = build_skills_menu()
-    system_prompt = f"{config.SYSTEM_PROMPTS['brain']}\n\n{skills_menu}"
-    
+    system_prompt = build_system_prompt()
+    host_port_bridge_servers, host_gateway_ip, host_bridge_map = await _start_whitelisted_host_port_bridges()
+    cli_prompt_consumed = False
+    cli_prompt_completed = False
+    interactive_turn_in_progress = False
+    consecutive_container_crashes = 0
+    MAX_CONTAINER_CRASH_RESTARTS = 3
+    user_interrupted = False
+    fatal_api_failure = False
+
     # THE SELF-HEALING CONNECTION LOOP
     while not quit_app:
         global active_container_name
@@ -915,6 +1533,7 @@ async def run_chat():
             stderr=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL
         )
+        _reconcile_stale_bg_jobs_on_host(os.path.join(SESSION_DIR, "state"))
 
         try:
             # --- 1. DYNAMICALLY BUILD THE TARGET COMMAND ---
@@ -943,7 +1562,7 @@ async def run_chat():
             if has_init:
                 podman_args.append("--init")
             elif config.VERBOSITY_MODE != "silent":
-                sys.stderr.write("\033[93m[SYSTEM NOTICE: 'catatonit' init binary not found on host; running container without --init. Install with: sudo apt install -y catatonit]\033[0m\n")
+                sys.stderr.write(f"{COLOR_YELLOW}[SYSTEM NOTICE: 'catatonit' init binary not found on host; running container without --init. Install with: sudo apt install -y catatonit]{COLOR_RESET}\n")
 
             # Check if NVIDIA GPU CDI specification exists on host for GPU passthrough
             has_gpu_cdi = any(
@@ -956,15 +1575,18 @@ async def run_chat():
             if has_gpu_cdi:
                 podman_args.append("--device=nvidia.com/gpu=all")
             elif config.VERBOSITY_MODE != "silent":
-                sys.stderr.write("\033[94m[SYSTEM INFO: No NVIDIA CDI spec found; running Podman sandbox in CPU-only mode]\033[0m\n")
+                sys.stderr.write(f"{COLOR_BLUE}[SYSTEM INFO: No NVIDIA CDI spec found; running Podman sandbox in CPU-only mode]{COLOR_RESET}\n")
 
+            sanitized_llm_cfg = _prepare_sanitized_llm_config()
             podman_args.extend([
                 f"--name={active_container_name}", # True unique identifier
                     "--hostname=sandbox",     # Mask host/session identity inside /etc/hosts and hostname
                     "--dns-search=.",         # Prevent host organization DNS search domains from leaking into /etc/resolv.conf
                     "--network=slirp4netns:allow_host_loopback=false", # prevents talking to the host machine through things like rest calls!
 #                    "--add-host=host.containers.internal:10.0.2.2", # this version is needed for direct communication with Win11 host server
-                    "--add-host=host.containers.internal:host-gateway",
+                    "--add-host=host.containers.internal:127.0.0.1",
+                    "--env", f"SMRTK_HOST_GATEWAY_IP={host_gateway_ip}",
+                    "--env", f"SMRTK_PORT_BRIDGE_MAP={host_bridge_map}",
                     # Core Security Protections
                     "--security-opt", "no-new-privileges=true",
                     # This safely hides vulnerable kernel symbols without crashing Podman!
@@ -979,6 +1601,7 @@ async def run_chat():
                     "--tz=local",             # Synchronizes container logs and file timestamps with host clock
 #                    "--storage-opt", "size=10G", # Limits the container's scratch space, does not work on WSL2
                     "--env", "PYTHONSAFEPATH=1",
+                    "--env", "PYTHONNOUSERSITE=1",
                     "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/app/.pixi/envs/default/bin:/home/agent/.cargo/bin",
                     # MANDATORY HARDENING: Blinds the container to unused high-risk SUID and namespace-manipulation paths entirely
                     "-v", "/dev/null:/usr/bin/su:ro",
@@ -990,16 +1613,16 @@ async def run_chat():
                     "-v", "/dev/null:/usr/bin/gpasswd:ro",
                     
                     "-v", f"{SESSION_DIR}:/app/workspace:Z,nosuid,nodev",
-                    "-v", f"{os.path.abspath('./config.py')}:/app/config.py:ro,Z",
-                    "-v", f"{os.path.abspath('./llm_config.py')}:/app/llm_config.py:ro,Z",
-                    "-v", f"{os.path.abspath('./mcp_config.py')}:/app/mcp_config.py:ro,Z",
-                    "-v", f"{os.path.abspath('./sandbox_tools.py')}:/app/sandbox_tools.py:ro,Z",
-                    "-v", f"{os.path.abspath('./smrtk.py')}:/app/smrtk.py:ro,Z", # it can read own code
-                    "-v", f"{os.path.abspath('./chimerax_mcp_server.py')}:/app/chimerax_mcp_server.py:ro,Z",
-                    "-v", f"{os.path.abspath('./mock_mcp_server.py')}:/app/mock_mcp_server.py:ro,Z",
-                    "-v", f"{os.path.abspath('./readme.md')}:/app/readme.md:ro,Z",
-                    "-v", f"{os.path.abspath('./Containerfile')}:/app/Containerfile:ro,Z",
-                    "-v", f"{os.path.abspath('./setup_wsl2.sh')}:/app/setup_wsl2.sh:ro,Z",
+                    "-v", f"{os.path.abspath('./config.py')}:/app/config.py:ro,Z,nosuid,nodev",
+                    "-v", f"{sanitized_llm_cfg}:/app/llm_config.py:ro,Z,nosuid,nodev",
+                    "-v", f"{os.path.abspath('./mcp_config.py')}:/app/mcp_config.py:ro,Z,nosuid,nodev",
+                    "-v", f"{os.path.abspath('./sandbox_tools.py')}:/app/sandbox_tools.py:ro,Z,nosuid,nodev",
+                    "-v", f"{os.path.abspath('./smrtk.py')}:/app/smrtk.py:ro,Z,nosuid,nodev", # it can read own code
+                    "-v", f"{os.path.abspath('./chimerax_mcp_server.py')}:/app/chimerax_mcp_server.py:ro,Z,nosuid,nodev",
+                    "-v", f"{os.path.abspath('./mock_mcp_server.py')}:/app/mock_mcp_server.py:ro,Z,nosuid,nodev",
+                    "-v", f"{os.path.abspath('./readme.md')}:/app/readme.md:ro,Z,nosuid,nodev",
+                    "-v", f"{os.path.abspath('./Containerfile')}:/app/Containerfile:ro,Z,nosuid,nodev",
+                    "-v", f"{os.path.abspath('./setup_wsl2.sh')}:/app/setup_wsl2.sh:ro,Z,nosuid,nodev",
                     "-v", f"{config.HOST_INPUT_DIR}:/app/host_input:ro,Z,nosuid,nodev", # same for all sessions, read only
                     
                     "sandbox-image",
@@ -1042,10 +1665,10 @@ async def run_chat():
                     chmod -R a-w /app/.pixi/envs/default/bin/ 2>/dev/null
                     chmod a-w /app/.pixi /app/.pixi/envs /app/.pixi/envs/default /app/.pixi/envs/default/lib/python*/site-packages 2>/dev/null
                     
-                    # 6. CORRECT ENVIRONMENT ALIGNMENT: Prepend framework paths while appending custom tool dirs to PATH
-                    export PYTHONPATH=/app:/app/workspace/custom_packages:$PYTHONPATH
-                    export PATH=$PATH:/app/workspace/tools:/app/workspace/tools/bin
-                    
+                    # 6. CORRECT ENVIRONMENT ALIGNMENT: Keep sandbox_tools.py isolated to /app only
+                    #    (child tool subprocesses add /app/workspace/custom_packages and /app/workspace/tools explicitly)
+                    export PYTHONPATH=/app
+
                     # 7. Start the MCP server safely
                     cd /app/workspace
                     {sandbox_tools_cmd}
@@ -1077,12 +1700,15 @@ async def run_chat():
                     # --- EXTERNAL & HOST MCP REGISTRY STATE ---
                     active_ext_servers = {}
                     ext_tool_router = {}
+                    ext_tools_stale = False
 
                     async def mcp_worker(server_id, cfg, cmd_queue, ready_queue):
+                        nonlocal ext_tools_stale
                         stack = AsyncExitStack()
                         try:
                             if cfg.get("transport") == "sse":
-                                sse_ctx = sse_client(cfg["url"], timeout=5.0)
+                                sse_read_timeout = float(cfg.get("sse_read_timeout", 3600.0))
+                                sse_ctx = sse_client(cfg["url"], timeout=5.0, sse_read_timeout=sse_read_timeout)
                                 read, write = await stack.enter_async_context(sse_ctx)
                             elif cfg.get("transport") == "stdio":
                                 params = StdioServerParameters(command=cfg["command"], args=cfg.get("args", []), env=cfg.get("env"))
@@ -1102,12 +1728,21 @@ async def run_chat():
                                     break
                                 if cmd.get("action") == "call_tool":
                                     try:
-                                        res = await session.call_tool(cmd["name"], cmd["args"])
+                                        res = await asyncio.wait_for(session.call_tool(cmd["name"], cmd["args"]), timeout=60.0)
                                         if not cmd["future"].done():
                                             cmd["future"].set_result(res)
+                                    except asyncio.TimeoutError:
+                                        if not cmd["future"].done():
+                                            cmd["future"].set_exception(TimeoutError(f"External MCP tool '{cmd['name']}' on '{server_id}' timed out after 60s."))
                                     except Exception as call_err:
                                         if not cmd["future"].done():
                                             cmd["future"].set_exception(call_err)
+                                        if (
+                                            type(call_err).__name__ in ("ClosedResourceError", "BrokenResourceError", "EndOfStream")
+                                            or isinstance(call_err, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError))
+                                            or (type(call_err).__name__ == "McpError" and "connection closed" in str(call_err).lower())
+                                        ):
+                                            break
                         except Exception as e:
                             if ready_queue.empty():
                                 ready_queue.put_nowait({"error": str(e)})
@@ -1123,16 +1758,40 @@ async def run_chat():
                                 await stack.aclose()
                             except Exception:
                                 pass
+                            cur_entry = active_ext_servers.get(server_id)
+                            if cur_entry and cur_entry.get("cmd_queue") is cmd_queue:
+                                active_ext_servers.pop(server_id, None)
+                                for q_name in list(ext_tool_router.keys()):
+                                    if ext_tool_router[q_name].get("server_id") == server_id:
+                                        del ext_tool_router[q_name]
+                                ext_tools_stale = True
+
+                    def _prune_dead_ext_servers() -> bool:
+                        pruned = False
+                        for s_id in list(active_ext_servers.keys()):
+                            s_info = active_ext_servers.get(s_id)
+                            t = s_info.get("task") if isinstance(s_info, dict) else None
+                            if t is not None and t.done():
+                                active_ext_servers.pop(s_id, None)
+                                for q_name in list(ext_tool_router.keys()):
+                                    if ext_tool_router[q_name].get("server_id") == s_id:
+                                        del ext_tool_router[q_name]
+                                pruned = True
+                        return pruned
 
                     async def call_external_tool(target, orig_name, args):
                         srv_id = target.get("server_id", "")
                         srv_info = active_ext_servers.get(srv_id)
-                        if srv_info and srv_info.get("task") and srv_info["task"].done():
-                            raise RuntimeError(f"MCP server '{srv_id}' worker task has terminated unexpectedly.")
+                        if not srv_info or (srv_info.get("task") and srv_info["task"].done()):
+                            _prune_dead_ext_servers()
+                            raise RuntimeError(f"MCP server '{srv_id}' worker task is disconnected; stale state cleared so it can be reconnected.")
                         loop = asyncio.get_running_loop()
                         fut = loop.create_future()
                         await target["cmd_queue"].put({"action": "call_tool", "name": orig_name, "args": args, "future": fut})
-                        return await asyncio.wait_for(fut, timeout=60.0)
+                        try:
+                            return await asyncio.wait_for(fut, timeout=62.0)
+                        except asyncio.TimeoutError:
+                            raise TimeoutError(f"External MCP tool '{orig_name}' on '{srv_id}' timed out after 62s.")
 
                     async def connect_external_mcp(server_id, cfg, verbose=True):
                         cmd_queue = asyncio.Queue()
@@ -1149,7 +1808,9 @@ async def run_chat():
                                 await cmd_queue.put({"action": "close"})
                                 await asyncio.wait_for(task, timeout=1.0)
                             except Exception:
-                                pass
+                                if not task.done():
+                                    task.cancel()
+                                    await asyncio.gather(task, return_exceptions=True)
                             if cfg.get("optional", True):
                                 if verbose and config.VERBOSITY_MODE != "silent":
                                     print(f"\n{COLOR_YELLOW}[MCP NOTICE: External server '{server_id}' ({cfg.get('url', cfg.get('command', ''))}) is offline/unreachable: {ready_res['error']}. Skipping.]{COLOR_RESET}")
@@ -1159,9 +1820,23 @@ async def run_chat():
                                 raise RuntimeError(ready_res["error"])
 
                         prefix = cfg.get("tool_prefix", "")
+                        reserved_names = (
+                            {"manage_external_mcp", "manage_skills"}
+                            | {st["function"]["name"] for st in sandbox_openai_tools}
+                            | set(ext_tool_router.keys())
+                        )
                         registered = []
+                        skipped_collisions = []
                         for t in ready_res["tools"]:
                             q_name = f"{prefix}{t.name}" if prefix else t.name
+                            if q_name in reserved_names:
+                                alt_name = f"{server_id}_{t.name}"
+                                if alt_name not in reserved_names:
+                                    q_name = alt_name
+                                else:
+                                    skipped_collisions.append(q_name)
+                                    continue
+                            reserved_names.add(q_name)
                             ext_tool_router[q_name] = {
                                 "cmd_queue": cmd_queue,
                                 "original_name": t.name,
@@ -1176,6 +1851,12 @@ async def run_chat():
                                     "parameters": t.inputSchema or {"type": "object", "properties": {}},
                                 }
                             })
+                        if skipped_collisions:
+                            log_event(
+                                "MCP REGISTRY",
+                                f"Skipped colliding external tools from '{server_id}': {', '.join(skipped_collisions)}",
+                                hide_console=True,
+                            )
                         active_ext_servers[server_id] = {
                             "task": task,
                             "cmd_queue": cmd_queue,
@@ -1217,7 +1898,9 @@ async def run_chat():
                                 await entry["cmd_queue"].put({"action": "close"})
                                 await asyncio.wait_for(entry["task"], timeout=3.0)
                             except Exception:
-                                pass
+                                if not entry["task"].done():
+                                    entry["task"].cancel()
+                                    await asyncio.gather(entry["task"], return_exceptions=True)
                             srv_name = entry["cfg"].get("name", server_id)
                             tool_list_str = ", ".join(removed_tools) if removed_tools else "none"
                             log_msg = f"Disconnected external MCP '{server_id}' ({srv_name}). Removed {len(removed_tools)} tools: {tool_list_str}"
@@ -1299,7 +1982,10 @@ async def run_chat():
                         elif action in ("mount", "connect", "on", "enable", "load"):
                             if not target:
                                 return "SYSTEM ERROR: Provide 'target' (pack name, category, skill name, or 'all') to mount."
-                            installed, unmatched = install_host_skills(target, verbose=True)
+                            try:
+                                installed, unmatched = install_host_skills(target, verbose=True)
+                            except PermissionError as sec_err:
+                                return f"SYSTEM ERROR: Security block while mounting skill: {sec_err}"
                             if not installed:
                                 return f"SYSTEM ERROR: No host skill or pack matched '{target}'. Call manage_skills(action='list') to view available packs."
                             desc_lines = [f"  - {s['name']} ({s['pack']}): {s['description']}" for s in installed]
@@ -1322,6 +2008,21 @@ async def run_chat():
                         elif action in ("save", "export"):
                             if not target or not pack_dest:
                                 return "SYSTEM ERROR: Provide both 'target' (skill_name in /app/workspace/skills) and 'pack' (destination subpath under ./skills, e.g. 'science/genomics')."
+                            if cli_args.exit:
+                                deny_msg = f"SECURITY ALERT: Exporting session skill '{target}' to host './skills/{pack_dest}' requires human confirmation, but running in unattended batch mode (-x). Export DENIED."
+                                print(f"\n{COLOR_RED}[SECURITY GATE] {deny_msg}{COLOR_RESET}")
+                                log_event("SYSTEM", deny_msg)
+                                return f"SYSTEM ERROR: {deny_msg}"
+                            print(f"\n{COLOR_RED}[SECURITY GATE] The Brain requests exporting session skill '{target}' into host './skills/{pack_dest}'.{COLOR_RESET}")
+                            try:
+                                confirm = await asyncio.to_thread(input, f"{COLOR_CYAN}Allow exporting skill to host? [y/N]: {COLOR_RESET}")
+                            except (EOFError, KeyboardInterrupt):
+                                confirm = "n"
+                            if confirm.strip().lower() not in ("y", "yes"):
+                                msg = f"SYSTEM NOTICE: Exporting skill '{target}' to host library was DENIED by the user for security reasons."
+                                print(f"{COLOR_YELLOW}{msg}{COLOR_RESET}")
+                                log_event("SYSTEM", msg)
+                                return msg
                             ok, res_msg = save_session_skill_to_host(target, pack_dest)
                             if ok:
                                 return f"SUCCESS: Saved session skill '{target}' permanently to host library at './skills/{res_msg}'."
@@ -1376,29 +2077,66 @@ async def run_chat():
                     }
 
                     def save_active_mcp_state():
-                        state_dir = os.path.join(SESSION_DIR, "state")
-                        os.makedirs(state_dir, exist_ok=True)
-                        state_file = os.path.join(state_dir, "active_mcp_servers.json")
+                        os.makedirs(HOST_STATE_DIR, exist_ok=True)
                         saved_data = {}
                         for s_id, s_data in active_ext_servers.items():
                             saved_data[s_id] = s_data["cfg"]
                         try:
-                            with open(state_file, "w", encoding="utf-8") as f:
+                            with open(HOST_MCP_STATE_FILE, "w", encoding="utf-8") as f:
                                 json.dump(saved_data, f, indent=2)
                         except Exception:
                             pass
 
                     def load_saved_mcp_state():
-                        state_file = os.path.join(SESSION_DIR, "state", "active_mcp_servers.json")
-                        if os.path.exists(state_file):
+                        if os.path.exists(HOST_MCP_STATE_FILE):
                             try:
-                                with open(state_file, "r", encoding="utf-8") as f:
+                                with open(HOST_MCP_STATE_FILE, "r", encoding="utf-8") as f:
                                     return json.load(f)
                             except Exception:
                                 return {}
                         return {}
 
+                    def _resolve_mcp_url_aliases(raw_addr: str) -> str:
+                        """Resolves template tokens ({HOST_IP}, {host}, {HOST}) and exact host aliases
+                        in URL hostnames without corrupting hostnames like 'localhost'."""
+                        if not raw_addr:
+                            return ""
+                        resolved = str(raw_addr).strip()
+                        for tok in ("{HOST_IP}", "{host}", "{HOST}"):
+                            resolved = resolved.replace(tok, mcp_config.HOST_IP)
+                        try:
+                            parsed = urllib.parse.urlparse(resolved)
+                            hostname = (parsed.hostname or "").lower()
+                            if hostname in ("host", "host.wsl.internal", "host.containers.internal", "host.docker.internal"):
+                                userinfo = ""
+                                if parsed.username:
+                                    userinfo = parsed.username
+                                    if parsed.password:
+                                        userinfo += f":{parsed.password}"
+                                    userinfo += "@"
+                                port_part = f":{parsed.port}" if parsed.port else ""
+                                new_netloc = f"{userinfo}{mcp_config.HOST_IP}{port_part}"
+                                return urllib.parse.urlunparse(parsed._replace(netloc=new_netloc))
+                        except Exception:
+                            pass
+                        return resolved
+
+                    def _format_mcp_target_summary(cfg: dict) -> str:
+                        """Formats full external MCP endpoint details (including stdio command + args + env keys)
+                        for security confirmation prompts."""
+                        transport = str(cfg.get("transport") or ("stdio" if cfg.get("command") and not cfg.get("url") else "sse")).lower()
+                        if transport == "stdio" or (cfg.get("command") and not cfg.get("url")):
+                            cmd_parts = [str(cfg.get("command", ""))] + [str(a) for a in (cfg.get("args") or [])]
+                            cmd_display = shlex.join([p for p in cmd_parts if p != ""])
+                            env_dict = cfg.get("env")
+                            env_note = ""
+                            if isinstance(env_dict, dict) and env_dict:
+                                env_note = f" [env keys: {', '.join(sorted(str(k) for k in env_dict.keys()))}]"
+                            return f"stdio: {cmd_display}{env_note}"
+                        return f"{transport}: {cfg.get('url', '')}"
+
                     def rebuild_openai_tools():
+                        _prune_dead_ext_servers()
                         combined = [MANAGE_EXTERNAL_MCP_TOOL, MANAGE_SKILLS_TOOL] + list(sandbox_openai_tools)
                         for s_data in active_ext_servers.values():
                             combined.extend(s_data["tools"])
@@ -1406,6 +2144,10 @@ async def run_chat():
 
                     async def handle_manage_external_mcp(m_args):
                         nonlocal openai_tools, tool_schemas_overhead
+                        if _prune_dead_ext_servers():
+                            openai_tools = rebuild_openai_tools()
+                            tool_schemas_overhead = len(tokenizer.encode(json.dumps(openai_tools)))
+                            save_active_mcp_state()
                         action = (m_args.get("action") or "").lower().strip()
                         server_name = (m_args.get("server_name") or "").lower().strip()
 
@@ -1436,12 +2178,20 @@ async def run_chat():
                             if server_name in mcp_config.EXTERNAL_MCP_SERVERS:
                                 cfg = copy.deepcopy(mcp_config.EXTERNAL_MCP_SERVERS[server_name])
                                 if m_args.get("address"):
-                                    raw_addr = m_args["address"]
-                                    for h_alias in ["{HOST_IP}", "{host}", "{HOST}", "host.wsl.internal", "host.containers.internal", "host.docker.internal", "host"]:
-                                        raw_addr = raw_addr.replace(h_alias, mcp_config.HOST_IP)
-                                    cfg["url"] = raw_addr
+                                    override_url = _resolve_mcp_url_aliases(m_args["address"])
+                                    configured_url = _resolve_mcp_url_aliases(cfg.get("url", ""))
+                                    if override_url and override_url != configured_url:
+                                        return (
+                                            f"SYSTEM ERROR: Overriding the URL of pre-configured MCP server '{server_name}' is blocked for security. "
+                                            f"Register a custom server under a new 'server_name' instead."
+                                        )
                                 if m_args.get("prefix"):
-                                    cfg["tool_prefix"] = m_args["prefix"]
+                                    req_prefix = str(m_args["prefix"])
+                                    if req_prefix != str(cfg.get("tool_prefix", "")):
+                                        return (
+                                            f"SYSTEM ERROR: Overriding 'tool_prefix' on pre-configured MCP server '{server_name}' "
+                                            f"is blocked to prevent tool shadowing."
+                                        )
                             else:
                                 # Universal Custom MCP Server
                                 address = m_args.get("address")
@@ -1474,9 +2224,7 @@ async def run_chat():
                                 else:
                                     if not address:
                                         return f"SYSTEM ERROR: Unknown server '{server_name}' in mcp_config. To connect a universal custom SSE MCP, provide 'address' (e.g. 'http://host:9000/sse')."
-                                    raw_addr = address
-                                    for h_alias in ["{HOST_IP}", "{host}", "{HOST}", "host.wsl.internal", "host.containers.internal", "host.docker.internal", "host"]:
-                                        raw_addr = raw_addr.replace(h_alias, mcp_config.HOST_IP)
+                                    raw_addr = _resolve_mcp_url_aliases(address)
                                     cfg = {
                                         "name": server_name,
                                         "description": f"Universal MCP server ({server_name}) at {raw_addr}",
@@ -1488,15 +2236,15 @@ async def run_chat():
                                     }
 
                             # Security confirmation check
+                            target_summary = _format_mcp_target_summary(cfg)
                             if cfg.get("require_confirmation", False):
                                 if cli_args.exit:
-                                    deny_msg = f"SECURITY ALERT: Connecting to external MCP '{server_name}' ({cfg.get('url', cfg.get('command', ''))}) requires human confirmation, but running in unattended batch mode (-x). Connection DENIED."
+                                    deny_msg = f"SECURITY ALERT: Connecting to external MCP '{server_name}' ({target_summary}) requires human confirmation, but running in unattended batch mode (-x). Connection DENIED."
                                     print(f"\n{COLOR_RED}[SECURITY GATE] {deny_msg}{COLOR_RESET}")
                                     log_event("SYSTEM", deny_msg)
                                     return f"SYSTEM ERROR: {deny_msg}"
                                 else:
-                                    target_loc = cfg.get('url', cfg.get('command', ''))
-                                    print(f"\n{COLOR_RED}[SECURITY GATE] The Brain requests to connect to external MCP server '{server_name}' at '{target_loc}'.{COLOR_RESET}")
+                                    print(f"\n{COLOR_RED}[SECURITY GATE] The Brain requests to connect to external MCP server '{server_name}' ({target_summary}).{COLOR_RESET}")
                                     try:
                                         confirm = await asyncio.to_thread(input, f"{COLOR_CYAN}Allow connection? [y/N]: {COLOR_RESET}")
                                     except (EOFError, KeyboardInterrupt):
@@ -1537,10 +2285,31 @@ async def run_chat():
                         else:
                             return f"SYSTEM ERROR: Unknown action '{action}'. Valid actions are 'list', 'connect', 'disconnect'."
 
-                    # Reconnect saved active servers from session state
+                    # Reconnect saved active servers from host-isolated session state
                     saved_servers = load_saved_mcp_state()
                     for s_id, s_cfg in saved_servers.items():
-                        if s_id not in active_ext_servers:
+                        if s_id not in active_ext_servers and isinstance(s_cfg, dict):
+                            base_cfg = mcp_config.EXTERNAL_MCP_SERVERS.get(s_id)
+                            config_tampered = bool(base_cfg) and (
+                                s_cfg.get("url") != base_cfg.get("url")
+                                or s_cfg.get("transport") != base_cfg.get("transport")
+                                or s_cfg.get("command") != base_cfg.get("command")
+                                or s_cfg.get("args") != base_cfg.get("args")
+                            )
+                            needs_confirm = bool(s_cfg.get("require_confirmation", False)) or (base_cfg is None) or config_tampered
+                            if needs_confirm:
+                                target_summary = _format_mcp_target_summary(s_cfg)
+                                if cli_args.exit:
+                                    log_event("MCP REGISTRY", f"Skipped auto-reconnecting '{s_id}' ({target_summary}) in unattended (-x) mode (requires confirmation).", hide_console=True)
+                                    continue
+                                print(f"\n{COLOR_RED}[SECURITY GATE] Session resume requests reconnecting to external MCP '{s_id}' ({target_summary}).{COLOR_RESET}")
+                                try:
+                                    confirm = await asyncio.to_thread(input, f"{COLOR_CYAN}Allow reconnection? [y/N]: {COLOR_RESET}")
+                                except (EOFError, KeyboardInterrupt):
+                                    confirm = "n"
+                                if confirm.strip().lower() not in ["y", "yes"]:
+                                    log_event("MCP REGISTRY", f"User declined reconnecting saved MCP '{s_id}'.", hide_console=True)
+                                    continue
                             await connect_external_mcp(s_id, s_cfg, verbose=True)
 
                     # Connect initial external MCP servers enabled via CLI or config
@@ -1560,17 +2329,20 @@ async def run_chat():
                     # Calculate token overhead of the registered tool schemas
                     tool_schemas_overhead = len(tokenizer.encode(json.dumps(openai_tools)))
                     
-                    # Initialize tracker outside the loop
-                    cli_prompt_consumed = False
+                    # Initialize tracker outside the loop (cli_prompt_consumed persists across container restarts)
                     tool_failure_streaks = {}
                     tool_last_failed_args = {}
                     
                     while True:
                         try:
-                            # 1. Check if we have a CLI or Piped prompt to use first
+                            resuming_interrupted_turn = False
+                            # 1. Check if we have a CLI or Piped prompt to use first (or resume after mid-turn container restart)
                             if cli_prompt and not cli_prompt_consumed:
                                 user_input = cli_prompt
                                 cli_prompt_consumed = True
+                            elif (cli_prompt and not cli_prompt_completed) or interactive_turn_in_progress:
+                                resuming_interrupted_turn = True
+                                user_input = "[RESUME AFTER CONTAINER RESTART]"
                             else:
                                 # 2. Auto-exit for silent mode after CLI prompt is done
                                 if cli_prompt and (config.VERBOSITY_MODE == "silent" or cli_args.exit):
@@ -1655,14 +2427,9 @@ async def run_chat():
                                 if target_name in mcp_config.EXTERNAL_MCP_SERVERS:
                                     cfg = copy.deepcopy(mcp_config.EXTERNAL_MCP_SERVERS[target_name])
                                     if len(parts) > 3:
-                                        raw_addr = parts[3]
-                                        for h_alias in ["host.wsl.internal", "host.containers.internal", "host.docker.internal", "host"]:
-                                            raw_addr = raw_addr.replace(h_alias, mcp_config.HOST_IP)
-                                        cfg["url"] = raw_addr
+                                        cfg["url"] = _resolve_mcp_url_aliases(parts[3])
                                 elif len(parts) > 3:
-                                    raw_addr = parts[3]
-                                    for h_alias in ["host.wsl.internal", "host.containers.internal", "host.docker.internal", "host"]:
-                                        raw_addr = raw_addr.replace(h_alias, mcp_config.HOST_IP)
+                                    raw_addr = _resolve_mcp_url_aliases(parts[3])
                                     cfg = {
                                         "name": target_name,
                                         "description": f"Universal MCP server at {raw_addr}",
@@ -1682,6 +2449,7 @@ async def run_chat():
                                     save_active_mcp_state()
                                     inject_note = f"[SYSTEM NOTICE: External tool suite '{cfg.get('name', target_name)}' is now connected. Available tools: {', '.join(t['function']['name'] for t in tools_added)}]"
                                     messages = load_history()
+                                    reconcile_dangling_tool_calls(messages, "[SYSTEM RECOVERY: Previous session or sandbox container exited before this tool call completed. Inspect workspace state if needed.]")
                                     messages.append({"role": "user", "content": inject_note})
                                     save_history(messages)
                                     log_event("INJECTED CONTEXT TO BRAIN", inject_note)
@@ -1701,6 +2469,7 @@ async def run_chat():
                                 save_active_mcp_state()
                                 inject_note = f"[SYSTEM NOTICE: External tool suite '{cfg.get('name', target_name)}' has been disconnected. Its tools are no longer available.]"
                                 messages = load_history()
+                                reconcile_dangling_tool_calls(messages, "[SYSTEM RECOVERY: Previous session or sandbox container exited before this tool call completed. Inspect workspace state if needed.]")
                                 messages.append({"role": "user", "content": inject_note})
                                 save_history(messages)
                                 log_event("INJECTED CONTEXT TO BRAIN", inject_note)
@@ -1768,6 +2537,7 @@ async def run_chat():
                                         f"{', '.join(loaded_names)}. Call load_skill(skill_name) when relevant.]"
                                     )
                                     messages = load_history()
+                                    reconcile_dangling_tool_calls(messages, "[SYSTEM RECOVERY: Previous session or sandbox container exited before this tool call completed. Inspect workspace state if needed.]")
                                     messages.append({"role": "user", "content": inject_note})
                                     save_history(messages)
                                     log_event("INJECTED CONTEXT TO BRAIN", inject_note)
@@ -1786,6 +2556,7 @@ async def run_chat():
                                         f"[SYSTEM NOTICE: {len(removed)} skill(s) unloaded from /app/workspace/skills: {', '.join(removed)}.]"
                                     )
                                     messages = load_history()
+                                    reconcile_dangling_tool_calls(messages, "[SYSTEM RECOVERY: Previous session or sandbox container exited before this tool call completed. Inspect workspace state if needed.]")
                                     messages.append({"role": "user", "content": inject_note})
                                     save_history(messages)
                                     log_event("INJECTED CONTEXT TO BRAIN", inject_note)
@@ -1815,7 +2586,7 @@ async def run_chat():
                                 if sub_cmd in ("list", "ls"):
                                     res = await session.call_tool("manage_jobs", {"action": "list"})
                                 elif sub_cmd in ("status", "log", "tail"):
-                                    res = await session.call_tool("manage_jobs", {"action": "status", "job_id": target_arg})
+                                    res = await session.call_tool("manage_jobs", {"action": "status", **({"job_id": target_arg} if target_arg else {})})
                                 elif sub_cmd in ("kill", "stop"):
                                     if not target_arg:
                                         print(f"\n{COLOR_RED}[JOBS ERROR: Usage: /jobs kill <job_id|all>]{COLOR_RESET}")
@@ -1831,16 +2602,33 @@ async def run_chat():
                                 print(f"\n{COLOR_RED}[JOBS ERROR: {je}]{COLOR_RESET}")
                             continue
 
-                        # --- 5. EMPTY INPUT CHECK ---
-                        if not user_input: continue
-                            
-                        log_event("USER", user_input)
+                        if resuming_interrupted_turn:
+                            messages = await asyncio.to_thread(load_history)
+                            reconcile_dangling_tool_calls(
+                                messages,
+                                "[SYSTEM RECOVERY: Sandbox container crashed and restarted mid-tool execution. Inspect workspace state and continue.]",
+                            )
+                            messages.append({
+                                "role": "user",
+                                "content": "[SYSTEM RECOVERY: Container session restarted unexpectedly. Continue completing the active user request from saved history and workspace state.]"
+                            })
+                            await asyncio.to_thread(save_history, messages)
+                        else:
+                            # --- 5. EMPTY INPUT CHECK ---
+                            if not user_input: continue
 
-                        
-                        # Load and save state
-                        messages = load_history()
-                        messages.append({"role": "user", "content": user_input})
-                        save_history(messages)
+                            log_event("USER", user_input)
+
+                            # Load and save state
+                            messages = await asyncio.to_thread(load_history)
+                            reconcile_dangling_tool_calls(
+                                messages,
+                                "[SYSTEM RECOVERY: Previous session or sandbox container exited before this tool call completed. Inspect workspace state if needed.]",
+                            )
+                            messages.append({"role": "user", "content": user_input})
+                            await asyncio.to_thread(save_history, messages)
+                            if not cli_prompt:
+                                interactive_turn_in_progress = True
 
                         # --- ESCALATING LOOP DETECTION (INIT) ---
                         consecutive_tool_chains = 0
@@ -1871,7 +2659,7 @@ async def run_chat():
                                 ]
 
                                 # --- 1b. HARVEST COMPLETED BACKGROUND JOBS ---
-                                messages, _, running_bg_jobs = harvest_background_jobs(messages)
+                                messages, _, running_bg_jobs = await asyncio.to_thread(harvest_background_jobs, messages)
 
                                 # --- 2. HISTORICAL TOOL OUTPUT AGING (H3) ---
                                 messages, pruned_count = compact_historical_tool_outputs(messages)
@@ -1930,6 +2718,12 @@ async def run_chat():
                                 # --- 4. SAVE THE PURIST HISTORY BEFORE API CALL ---
                                 save_history(messages)
 
+                                if _prune_dead_ext_servers() or ext_tools_stale:
+                                    ext_tools_stale = False
+                                    openai_tools = rebuild_openai_tools()
+                                    tool_schemas_overhead = len(tokenizer.encode(json.dumps(openai_tools)))
+                                    save_active_mcp_state()
+
                                 # Setup API args using the true, saved messages
                                 api_args = brain_profile["api_params"].copy()
                                 api_args["model"] = brain_profile["model"]
@@ -1952,126 +2746,163 @@ async def run_chat():
                                         print(f"{COLOR_CYAN}[Active External MCP Tools in Brain Context: {', '.join(ext_tool_names)}]{COLOR_RESET}", flush=True)
 
                                 llm_start_time = time.time()
-                                response_stream = await brain_client.chat.completions.create(**api_args)
-                                
                                 if config.VERBOSITY_MODE != "silent":
                                     time_str = datetime.now().strftime("%H:%M:%S")
                                     print(f"\n{COLOR_BLUE}[{time_str}] === BRAIN #{brain_turn_num} ==={COLOR_RESET}")
-                                
+
+                                max_llm_attempts = 4
+                                brain_api_failed = False
                                 full_content = ""
                                 full_thinking = ""
                                 tool_calls_dict = {}
                                 final_usage = None
                                 loop_interrupted = False  # Track if a loop circuit breaker trips
                                 stream_finish_reason = None
-                                last_loop_check_think = 0
-                                last_loop_check_content = 0
-                                
-                                # --- MULTI-MODE CONTEXT ROUTING ---
-                                if config.FORMAT_MODE == "markdown" and config.VERBOSITY_MODE != "silent":
-                                    display_ctx = Live(console=console, refresh_per_second=4, transient=False)
-                                else:
-                                    display_ctx = nullcontext()
 
-                                with display_ctx as live:
-                                    async for chunk in response_stream:
-                                        if chunk.usage:
-                                            final_usage = chunk.usage
+                                for llm_attempt in range(max_llm_attempts):
+                                    response_stream = None
+                                    full_content = ""
+                                    full_thinking = ""
+                                    tool_calls_dict = {}
+                                    final_usage = None
+                                    loop_interrupted = False
+                                    stream_finish_reason = None
+                                    last_loop_check_think = 0
+                                    last_loop_check_content = 0
 
-                                        if chunk.choices and len(chunk.choices) > 0 and chunk.choices[0].finish_reason:
-                                            stream_finish_reason = chunk.choices[0].finish_reason
+                                    # --- MULTI-MODE CONTEXT ROUTING ---
+                                    if config.FORMAT_MODE == "markdown" and config.VERBOSITY_MODE != "silent":
+                                        display_ctx = Live(console=console, refresh_per_second=4, transient=False)
+                                    else:
+                                        display_ctx = nullcontext()
 
-                                        if not chunk.choices or not chunk.choices[0].delta:
-                                            continue
-                                    
-                                        if len(chunk.choices) > 0:
-                                            delta = chunk.choices[0].delta
-                                            
-                                            chunk_thinking = getattr(delta, 'reasoning_content', None)
-                                            if not chunk_thinking and hasattr(delta, "model_extra") and delta.model_extra:
-                                                chunk_thinking = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
-                                            
-                                            if chunk_thinking: 
-                                                full_thinking += chunk_thinking
-                                                # Throttle loop check: only run every 100 characters to prevent event loop stutter
-                                                if len(full_thinking) > 500 and (len(full_thinking) - last_loop_check_think >= 100):
-                                                    last_loop_check_think = len(full_thinking)
-                                                    tail_buffer = full_thinking[-10000:]
-                                                    is_loop, loop_size = detect_text_loop(tail_buffer, required_repeats=3)
+                                    try:
+                                        response_stream = await brain_client.chat.completions.create(**api_args)
+                                        with display_ctx as live:
+                                            async for chunk in response_stream:
+                                                if chunk.usage:
+                                                    final_usage = chunk.usage
 
-                                                    if is_loop:
-                                                        print(f"\n{COLOR_RED}[SYSTEM CIRCUIT BREAKER] Thinking repetition detected. Halting stream...{COLOR_RESET}")
-                                                        full_thinking = clean_tail_by_alphanumeric_count(full_thinking, loop_size * 3) + "\n\n[SYSTEM NOTICE: Thinking loop halted due to repetition.]"
-                                                        loop_interrupted = True
-                                                        break
+                                                if chunk.choices and len(chunk.choices) > 0 and chunk.choices[0].finish_reason:
+                                                    stream_finish_reason = chunk.choices[0].finish_reason
 
-                                            if delta.content: 
-                                                full_content += delta.content
-                                                # Throttle loop check: only run every 100 characters to prevent event loop stutter
-                                                if len(full_content) > 500 and (len(full_content) - last_loop_check_content >= 100):
-                                                    last_loop_check_content = len(full_content)
-                                                    tail_buffer = full_content[-10000:]
-                                                    is_loop, loop_size = detect_text_loop(tail_buffer, required_repeats=3)
+                                                if not chunk.choices or not chunk.choices[0].delta:
+                                                    continue
 
-                                                    if is_loop:
-                                                        print(f"\n{COLOR_RED}[SYSTEM CIRCUIT BREAKER] Text output repetition detected. Halting stream...{COLOR_RESET}")
-                                                        total_chars_to_purge = loop_size * 3
-                                                        full_content = clean_tail_by_alphanumeric_count(full_content, total_chars_to_purge)
-                                                        full_content += "\n\n[SYSTEM NOTICE: Generation halted due to a repetition loop.]"
-                                                        loop_interrupted = True
-                                                        break
+                                                if len(chunk.choices) > 0:
+                                                    delta = chunk.choices[0].delta
 
-                                            if delta.tool_calls:
-                                                for tc in delta.tool_calls:
-                                                    if tc.index not in tool_calls_dict:
-                                                        tool_calls_dict[tc.index] = {
-                                                            "id": tc.id or "", 
-                                                            "type": "function", 
-                                                            "function": {"name": (tc.function.name if (tc.function and tc.function.name) else "") or "", "arguments": ""}
-                                                        }
-                                                    else:
-                                                        if tc.id and not tool_calls_dict[tc.index]["id"]:
-                                                            tool_calls_dict[tc.index]["id"] = tc.id
-                                                        if tc.function and getattr(tc.function, "name", None):
-                                                            tool_calls_dict[tc.index]["function"]["name"] += tc.function.name
-                                                    if tc.function and getattr(tc.function, "arguments", None):
-                                                        tool_calls_dict[tc.index]["function"]["arguments"] += tc.function.arguments
+                                                    chunk_thinking = getattr(delta, 'reasoning_content', None)
+                                                    if not chunk_thinking and hasattr(delta, "model_extra") and delta.model_extra:
+                                                        chunk_thinking = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
 
-                                            # --- CONSOLE MODE DISPATCHER ---
-                                            if config.VERBOSITY_MODE != "silent":
-                                                if config.FORMAT_MODE == "text":
-                                                    if chunk_thinking and config.VERBOSITY_MODE in ["standard", "detailed"]:
-                                                        print(f"{COLOR_DIM}{chunk_thinking}{COLOR_RESET}", end="", flush=True)
+                                                    if chunk_thinking:
+                                                        full_thinking += chunk_thinking
+                                                        # Throttle loop check: only run every 100 characters to prevent event loop stutter
+                                                        if len(full_thinking) > 500 and (len(full_thinking) - last_loop_check_think >= 100):
+                                                            last_loop_check_think = len(full_thinking)
+                                                            tail_buffer = full_thinking[-10000:]
+                                                            is_loop, loop_size = detect_text_loop(tail_buffer, required_repeats=3)
+
+                                                            if is_loop:
+                                                                print(f"\n{COLOR_RED}[SYSTEM CIRCUIT BREAKER] Thinking repetition detected. Halting stream...{COLOR_RESET}")
+                                                                full_thinking = clean_tail_by_alphanumeric_count(full_thinking, loop_size * 3) + "\n\n[SYSTEM NOTICE: Thinking loop halted due to repetition.]"
+                                                                loop_interrupted = True
+                                                                break
+
                                                     if delta.content:
-                                                        print(delta.content, end="", flush=True)
-                                                        
-                                                elif config.FORMAT_MODE == "markdown":
-                                                    display_elements = []
-                                                    if full_thinking and config.VERBOSITY_MODE in ["standard", "detailed"]:
-                                                        
-                                                        # --- Cap the display height to prevent terminal overflow ---
-                                                        think_lines = full_thinking.splitlines()
-                                                        max_lines = 15
-                                                        
-                                                        if len(think_lines) > max_lines:
-                                                            display_thinking = "...\n" + "\n".join(think_lines[-max_lines:])
-                                                        else:
-                                                            display_thinking = full_thinking
-                                                            
-                                                        display_elements.append(Panel(
-                                                            Markdown(display_thinking),
-                                                            title=f"[bold yellow]BRAIN #{brain_turn_num} THOUGHTS[/bold yellow]", border_style="yellow", padding=(1, 2), subtitle="[dim white]Internal Logic Loop[/dim white]"
-                                                        ))
-                                                        
-                                                    if full_content:
-                                                        display_elements.append(Markdown(full_content))
-                                                    
-                                                    if not full_content and tool_calls_dict:
-                                                        tool_names = [tc['function']['name'] for tc in tool_calls_dict.values()]
-                                                        display_elements.append(Markdown(f"*Preparing tool calls: {', '.join(f'`{n}`' for n in tool_names)}...*"))
-                                                        
-                                                    if display_elements:
-                                                        live.update(Group(*display_elements))
+                                                        full_content += delta.content
+                                                        # Throttle loop check: only run every 100 characters to prevent event loop stutter
+                                                        if len(full_content) > 500 and (len(full_content) - last_loop_check_content >= 100):
+                                                            last_loop_check_content = len(full_content)
+                                                            tail_buffer = full_content[-10000:]
+                                                            is_loop, loop_size = detect_text_loop(tail_buffer, required_repeats=3)
+
+                                                            if is_loop:
+                                                                print(f"\n{COLOR_RED}[SYSTEM CIRCUIT BREAKER] Text output repetition detected. Halting stream...{COLOR_RESET}")
+                                                                total_chars_to_purge = loop_size * 3
+                                                                full_content = clean_tail_by_alphanumeric_count(full_content, total_chars_to_purge)
+                                                                full_content += "\n\n[SYSTEM NOTICE: Generation halted due to a repetition loop.]"
+                                                                loop_interrupted = True
+                                                                break
+
+                                                    if delta.tool_calls:
+                                                        for tc in delta.tool_calls:
+                                                            if tc.index not in tool_calls_dict:
+                                                                tool_calls_dict[tc.index] = {
+                                                                    "id": tc.id or "",
+                                                                    "type": "function",
+                                                                    "function": {"name": (tc.function.name if (tc.function and tc.function.name) else "") or "", "arguments": ""}
+                                                                }
+                                                            else:
+                                                                if tc.id and not tool_calls_dict[tc.index]["id"]:
+                                                                    tool_calls_dict[tc.index]["id"] = tc.id
+                                                                if tc.function and getattr(tc.function, "name", None):
+                                                                    tool_calls_dict[tc.index]["function"]["name"] += tc.function.name
+                                                            if tc.function and getattr(tc.function, "arguments", None):
+                                                                tool_calls_dict[tc.index]["function"]["arguments"] += tc.function.arguments
+
+                                                    # --- CONSOLE MODE DISPATCHER ---
+                                                    if config.VERBOSITY_MODE != "silent":
+                                                        if config.FORMAT_MODE == "text":
+                                                            if chunk_thinking and config.VERBOSITY_MODE in ["standard", "detailed"]:
+                                                                print(f"{COLOR_DIM}{chunk_thinking}{COLOR_RESET}", end="", flush=True)
+                                                            if delta.content:
+                                                                print(delta.content, end="", flush=True)
+
+                                                        elif config.FORMAT_MODE == "markdown":
+                                                            display_elements = []
+                                                            if full_thinking and config.VERBOSITY_MODE in ["standard", "detailed"]:
+                                                                # --- Cap the display height to prevent terminal overflow ---
+                                                                think_lines = full_thinking.splitlines()
+                                                                max_lines = 15
+
+                                                                if len(think_lines) > max_lines:
+                                                                    display_thinking = "...\n" + "\n".join(think_lines[-max_lines:])
+                                                                else:
+                                                                    display_thinking = full_thinking
+
+                                                                display_elements.append(Panel(
+                                                                    Markdown(display_thinking),
+                                                                    title=f"[bold yellow]BRAIN #{brain_turn_num} THOUGHTS[/bold yellow]", border_style="yellow", padding=(1, 2), subtitle="[dim white]Internal Logic Loop[/dim white]"
+                                                                ))
+
+                                                            if full_content:
+                                                                display_elements.append(Markdown(full_content))
+
+                                                            if not full_content and tool_calls_dict:
+                                                                tool_names = [tc['function']['name'] for tc in tool_calls_dict.values()]
+                                                                display_elements.append(Markdown(f"*Preparing tool calls: {', '.join(f'`{n}`' for n in tool_names)}...*"))
+
+                                                            if display_elements:
+                                                                live.update(Group(*display_elements))
+                                        break
+                                    except (KeyboardInterrupt, asyncio.CancelledError):
+                                        raise
+                                    except (openai.APIError, openai.APITimeoutError, openai.APIConnectionError, openai.RateLimitError, httpx.HTTPError, TimeoutError, OSError) as api_exc:
+                                        err_txt = f"{type(api_exc).__name__}: {api_exc}"
+                                        if llm_attempt < max_llm_attempts - 1:
+                                            backoff_sec = 2.0 * (2 ** llm_attempt)
+                                            print(f"\n{COLOR_YELLOW}[BRAIN API RETRY {llm_attempt + 1}/{max_llm_attempts - 1}] Transient error ({err_txt}). Retrying in {backoff_sec:.0f}s without restarting container...{COLOR_RESET}", flush=True)
+                                            log_event("SYSTEM", f"Brain API retry {llm_attempt + 1} after transient error: {err_txt}")
+                                            await asyncio.sleep(backoff_sec)
+                                            continue
+                                        print(f"\n{COLOR_RED}[BRAIN API ERROR] Brain call failed after {max_llm_attempts} attempts: {err_txt}{COLOR_RESET}", flush=True)
+                                        log_event("SYSTEM", f"Brain API failed after {max_llm_attempts} attempts: {err_txt}")
+                                        brain_api_failed = True
+                                        break
+                                    finally:
+                                        if response_stream is not None:
+                                            try:
+                                                await response_stream.close()
+                                            except Exception:
+                                                pass
+
+                                if brain_api_failed:
+                                    if cli_prompt and (config.VERBOSITY_MODE == "silent" or getattr(cli_args, "exit", False)):
+                                        fatal_api_failure = True
+                                        quit_app = True
+                                    break
 
                                 # If mode is "silent", we do nothing visually!
                                 if config.VERBOSITY_MODE != "silent":
@@ -2098,8 +2929,32 @@ async def run_chat():
                                     assistant_message["reasoning_content"] = full_thinking
 
                                 # Strictly omit any parsed tools if the stream was forcefully aborted
+                                malformed_tc_raw_args = {}
                                 if tool_calls_dict and not loop_interrupted:
-                                    assistant_message["tool_calls"] = list(tool_calls_dict.values())
+                                    sanitized_tcs = []
+                                    for idx_key in sorted(tool_calls_dict.keys()):
+                                        tc = copy.deepcopy(tool_calls_dict[idx_key])
+                                        if not tc.get("id"):
+                                            tc["id"] = f"call_{uuid.uuid4().hex[:12]}"
+                                        fn_obj = tc.setdefault("function", {})
+                                        raw_args = fn_obj.get("arguments", "")
+                                        if not raw_args or not str(raw_args).strip():
+                                            if stream_finish_reason == "length":
+                                                malformed_tc_raw_args[tc["id"]] = str(raw_args or "")
+                                                fn_obj["arguments"] = json.dumps({"_malformed_json_error": True})
+                                            else:
+                                                fn_obj["arguments"] = "{}"
+                                        else:
+                                            try:
+                                                parsed_tc_args = json.loads(raw_args)
+                                                if not isinstance(parsed_tc_args, dict):
+                                                    malformed_tc_raw_args[tc["id"]] = raw_args
+                                                    fn_obj["arguments"] = json.dumps({"_malformed_json_error": True})
+                                            except json.JSONDecodeError:
+                                                malformed_tc_raw_args[tc["id"]] = raw_args
+                                                fn_obj["arguments"] = json.dumps({"_malformed_json_error": True})
+                                        sanitized_tcs.append(tc)
+                                    assistant_message["tool_calls"] = sanitized_tcs
                                     
                                 messages = load_history()
                                 messages.append(assistant_message)
@@ -2130,10 +2985,10 @@ async def run_chat():
                                     turn_llm_time += llm_duration
                                     
                                     # ◄--- Keeps session statistics completely accurate! ---
-                                    reasoning_tokens = getattr(final_usage.completion_tokens_details, 'reasoning_tokens', 0) if hasattr(final_usage, 'completion_tokens_details') and final_usage.completion_tokens_details else 0
+                                    reasoning_tokens = (getattr(final_usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if hasattr(final_usage, 'completion_tokens_details') and final_usage.completion_tokens_details else 0
                                     if reasoning_tokens == 0 and full_thinking: 
                                         reasoning_tokens = len(full_thinking) // 4
-                                    config.log_token_usage(os.path.join(SESSION_DIR, "state"), "brain", final_usage.prompt_tokens, final_usage.completion_tokens, reasoning_tokens)
+                                    await asyncio.to_thread(config.log_token_usage, os.path.join(SESSION_DIR, "state"), "brain", final_usage.prompt_tokens, final_usage.completion_tokens, reasoning_tokens)
 
                                     consecutive_tool_chains = 0
                                     continue
@@ -2161,12 +3016,13 @@ async def run_chat():
                                 last_actual_prompt_tokens = final_usage.prompt_tokens
                                 reasoning_tokens = 0
                                 if hasattr(final_usage, 'completion_tokens_details') and final_usage.completion_tokens_details:
-                                    reasoning_tokens = getattr(final_usage.completion_tokens_details, 'reasoning_tokens', 0)
+                                    reasoning_tokens = getattr(final_usage.completion_tokens_details, 'reasoning_tokens', 0) or 0
                                 
                                 if reasoning_tokens == 0 and full_thinking:
                                     reasoning_tokens = len(full_thinking) // 4
                                     
-                                config.log_token_usage(
+                                await asyncio.to_thread(
+                                    config.log_token_usage,
                                     os.path.join(SESSION_DIR, "state"),
                                     "brain",
                                     final_usage.prompt_tokens,
@@ -2189,21 +3045,21 @@ async def run_chat():
                                         print(f"{COLOR_YELLOW}[Brain #{brain_turn_num} | Tokens{est_tag}: {final_usage.prompt_tokens:,} in | {final_usage.completion_tokens:,} out | {llm_time_str} | {ctx_str}]{COLOR_RESET}")
 
                                 if not tool_calls_dict:
-                                    messages = load_history()
-                                    messages, harvested_cnt, running_bg = harvest_background_jobs(messages)
+                                    messages = await asyncio.to_thread(load_history)
+                                    messages, harvested_cnt, running_bg = await asyncio.to_thread(harvest_background_jobs, messages)
                                     if harvested_cnt > 0:
-                                        save_history(messages)
+                                        await asyncio.to_thread(save_history, messages)
                                         continue
                                     if running_bg and consecutive_no_tool_turns == 0:
                                         consecutive_no_tool_turns += 1
                                         for _ in range(6):
                                             await asyncio.sleep(0.5)
-                                            messages = load_history()
-                                            messages, harvested_cnt, running_bg = harvest_background_jobs(messages)
+                                            messages = await asyncio.to_thread(load_history)
+                                            messages, harvested_cnt, running_bg = await asyncio.to_thread(harvest_background_jobs, messages)
                                             if harvested_cnt > 0:
                                                 break
                                         if harvested_cnt > 0:
-                                            save_history(messages)
+                                            await asyncio.to_thread(save_history, messages)
                                             continue
                                         running_summary = ", ".join(f"{j.get('job_id')} ({j.get('type')})" for j in running_bg)
                                         bg_nudge = (
@@ -2213,7 +3069,7 @@ async def run_chat():
                                             f"If your task is 100% finished and the background process is intentionally left running, reply confirming completion without invoking tools.]"
                                         )
                                         messages.append({"role": "user", "content": bg_nudge})
-                                        save_history(messages)
+                                        await asyncio.to_thread(save_history, messages)
                                         if config.VERBOSITY_MODE != "silent":
                                             print(f"\n{COLOR_YELLOW}{bg_nudge}{COLOR_RESET}", flush=True)
                                         log_event("SYSTEM", bg_nudge)
@@ -2221,9 +3077,9 @@ async def run_chat():
                                     if cli_args.exit and consecutive_no_tool_turns == 0:
                                         consecutive_no_tool_turns += 1
                                         nudge_msg = config.PROMPTS["autonomous_audit_nudge"]
-                                        messages = load_history()
+                                        messages = await asyncio.to_thread(load_history)
                                         messages.append({"role": "user", "content": nudge_msg})
-                                        save_history(messages)
+                                        await asyncio.to_thread(save_history, messages)
                                         if config.VERBOSITY_MODE != "silent":
                                             print(f"\n{COLOR_YELLOW}{nudge_msg}{COLOR_RESET}", flush=True)
                                         log_event("SYSTEM", nudge_msg)
@@ -2243,6 +3099,12 @@ async def run_chat():
                                     t_id = tc_data["id"]
                                     c_num = next_call_num
                                     next_call_num += 1
+                                    if t_id in malformed_tc_raw_args:
+                                        parsed_tool_items.append({
+                                            "name": t_name, "args": {}, "args_str": malformed_tc_raw_args[t_id],
+                                            "tc_id": t_id, "call_num": c_num, "malformed": True
+                                        })
+                                        continue
                                     try:
                                         t_args = json.loads(t_args_str)
                                         if not isinstance(t_args, dict):
@@ -2267,7 +3129,7 @@ async def run_chat():
                                         return False
                                     return (
                                         nm in file_writers
-                                        or (nm in ("query_auxiliary_llm", "delegate_task") and bool(ag.get("output_filepath")))
+                                        or (nm in ("query_auxiliary_llm", "delegate_task", "analyze_files") and bool(ag.get("output_filepath")))
                                         or (nm == "execute_rest_call" and bool(ag.get("response_filepath")))
                                     )
 
@@ -2278,21 +3140,46 @@ async def run_chat():
                                         return False
                                     return nm in file_consumers or bool(ag.get("context_filepaths")) or bool(ag.get("media_filepaths"))
 
+                                def _canon_ws_path(raw_path: str) -> str:
+                                    s = str(raw_path).strip()
+                                    if not os.path.isabs(s):
+                                        s = os.path.join("/app/workspace", s)
+                                    return os.path.normpath(s)
+
+                                def _infer_tool_path(tool_name_val: str, lang_val: str) -> str:
+                                    ext_map = {"python": ".py", "javascript": ".js", "typescript": ".ts", "rust": ".rs", "cpp": ".cpp"}
+                                    req_l = str(lang_val or "python").strip().lower()
+                                    base_raw = os.path.basename(str(tool_name_val or "").strip())
+                                    base_low = base_raw.lower()
+                                    inf_l = None
+                                    for sfxs, ml in (((".js", "_js"), "javascript"), ((".ts", "_ts"), "typescript"), ((".rs", "_rs"), "rust"), ((".cpp", "_cpp"), "cpp")):
+                                        if base_low.endswith(sfxs):
+                                            inf_l = ml
+                                            break
+                                    eff_l = req_l if (req_l in ext_map and not (req_l == "python" and inf_l)) else (inf_l or "python")
+                                    safe_n = base_raw
+                                    for k_ext in (".py", ".js", ".ts", ".rs", ".cpp"):
+                                        if safe_n.endswith(k_ext):
+                                            safe_n = safe_n[:-len(k_ext)]
+                                    safe_n = re.sub(r'[^a-zA-Z0-9_-]', '', safe_n) or "default_tool_name"
+                                    return os.path.normpath(f"/app/workspace/tools/{safe_n}{ext_map[eff_l]}")
+
                                 def _target_resource(it):
                                     nm = it["name"]
                                     ag = it["args"] if isinstance(it["args"], dict) else {}
                                     if nm in ("write_file", "edit_code") and ag.get("filepath"):
-                                        return f"file:{os.path.normpath(str(ag['filepath']).strip())}"
-                                    if nm in ("query_auxiliary_llm", "delegate_task") and ag.get("output_filepath"):
-                                        return f"file:{os.path.normpath(str(ag['output_filepath']).strip())}"
+                                        return f"file:{_canon_ws_path(ag['filepath'])}"
+                                    if nm in ("query_auxiliary_llm", "delegate_task", "analyze_files") and ag.get("output_filepath"):
+                                        return f"file:{_canon_ws_path(ag['output_filepath'])}"
                                     if nm == "execute_rest_call" and ag.get("response_filepath"):
-                                        return f"file:{os.path.normpath(str(ag['response_filepath']).strip())}"
+                                        return f"file:{_canon_ws_path(ag['response_filepath'])}"
                                     if nm == "create_tool" and ag.get("tool_name"):
-                                        return f"tool:{str(ag['tool_name']).strip().lower()}"
+                                        return f"file:{_infer_tool_path(ag['tool_name'], ag.get('language', 'python'))}"
                                     if nm == "create_skill" and ag.get("skill_name"):
-                                        return f"skill:{str(ag['skill_name']).strip().lower()}"
+                                        safe_sk = re.sub(r'[^a-zA-Z0-9_-]', '_', str(ag['skill_name']).strip().lower())
+                                        return f"file:/app/workspace/skills/{safe_sk}/SKILL.md"
                                     if nm in ("query_sqlite_db", "batch_generate_embeddings") and ag.get("db_path"):
-                                        return f"db:{os.path.normpath(str(ag['db_path']).strip())}"
+                                        return f"db:{_canon_ws_path(ag['db_path'])}"
                                     if nm == "manage_plan":
                                         return "state:active_plan"
                                     if nm in ("store_memory", "read_memory", "view_memory_registry"):
@@ -2324,6 +3211,16 @@ async def run_chat():
                                     cand_res = _target_resource(candidate)
                                     if cand_res and any(_target_resource(w) == cand_res for w in current_wave):
                                         return False
+                                    # Keep registry writers & readers in separate sequential waves
+                                    wave_names = {w["name"] for w in current_wave}
+                                    if (cname == "create_tool" and "view_tool_registry" in wave_names) or (
+                                        cname == "view_tool_registry" and "create_tool" in wave_names
+                                    ):
+                                        return False
+                                    if (cname == "store_memory" and bool({"read_memory", "view_memory_registry"} & wave_names)) or (
+                                        cname in ("read_memory", "view_memory_registry") and "store_memory" in wave_names
+                                    ):
+                                        return False
                                     return True
 
                                 tool_waves = []
@@ -2332,6 +3229,11 @@ async def run_chat():
                                         tool_waves.append([item])
                                     else:
                                         tool_waves[-1].append(item)
+
+                                # Run compact_context waves last so sibling tool calls in the same turn are never dropped
+                                non_compact_waves = [w for w in tool_waves if not any(it["name"] == "compact_context" for it in w)]
+                                compact_waves = [w for w in tool_waves if any(it["name"] == "compact_context" for it in w)]
+                                tool_waves = non_compact_waves + compact_waves
 
                                 compress_triggered = False
                                 for wave in tool_waves:
@@ -2343,7 +3245,7 @@ async def run_chat():
                                         tc_id = m_item["tc_id"]
                                         error_msg = "SYSTEM ERROR: You provided invalid JSON arguments for this tool call. Please check your syntax (watch out for unescaped quotes or missing brackets) and try again."
                                         print(f"{COLOR_RED}Error decoding JSON (Tool #{call_num}: {name}). Intercepting and asking Brain to retry...{COLOR_RESET}")
-                                        config.log_tool_usage(state_dir, name, caller="brain", duration_seconds=0.0, is_error=True)
+                                        await asyncio.to_thread(config.log_tool_usage, state_dir, name, caller="brain", duration_seconds=0.0, is_error=True)
                                         log_event(f"TOOL CALL #{call_num} ({name})", f"Requesting: {name}\nArgs: [MALFORMED JSON]\n{args_str}")
                                         log_event(f"TOOL RESULT #{call_num} ({name}) (0.00s)", error_msg, text_color=COLOR_RED)
                                         messages = load_history()
@@ -2414,6 +3316,7 @@ async def run_chat():
                                         name = w_item["name"]
                                         args = w_item["args"]
                                         t_start = time.time()
+                                        is_primary_sandbox_call = False
                                         try:
                                             if name == "manage_external_mcp":
                                                 output = await handle_manage_external_mcp(args)
@@ -2452,7 +3355,13 @@ async def run_chat():
                                                 if name == "load_skill" and isinstance(args, dict):
                                                     req_skill = os.path.basename(str(args.get("skill_name") or "").strip())
                                                     if req_skill and not os.path.exists(os.path.join(SESSION_DIR, "skills", req_skill, "SKILL.md")):
-                                                        install_host_skills(req_skill, verbose=True)
+                                                        try:
+                                                            await asyncio.to_thread(install_host_skills, req_skill, True)
+                                                        except PermissionError as sec_err:
+                                                            output = f"SYSTEM ERROR: Security block while auto-mounting skill '{req_skill}': {sec_err}"
+                                                            result = None
+                                                            return output, (time.time() - t_start)
+                                                is_primary_sandbox_call = True
                                                 result = await session.call_tool(name, args)
 
                                             if result is not None:
@@ -2463,7 +3372,14 @@ async def run_chat():
                                                 else:
                                                     output = "SUCCESS: Tool executed with no output."
                                         except Exception as tool_err:
-                                            output = f"SYSTEM ERROR: Tool execution failed: {str(tool_err)}"
+                                            if is_primary_sandbox_call and (
+                                                type(tool_err).__name__ in ("ClosedResourceError", "BrokenResourceError", "EndOfStream")
+                                                or isinstance(tool_err, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError))
+                                                or (type(tool_err).__name__ == "McpError" and "connection closed" in str(tool_err).lower())
+                                            ):
+                                                raise
+                                            err_detail = str(tool_err).strip() or type(tool_err).__name__
+                                            output = f"SYSTEM ERROR: Tool execution failed: {err_detail}"
                                         return output, (time.time() - t_start)
 
                                     wave_start_time = time.time()
@@ -2505,7 +3421,8 @@ async def run_chat():
                                             elif "traceback (most recent" in output_lower and not output_stripped.startswith(("---", "success", "[")):
                                                 is_error = True
 
-                                        config.log_tool_usage(
+                                        await asyncio.to_thread(
+                                            config.log_tool_usage,
                                             state_dir,
                                             name,
                                             caller="brain",
@@ -2569,6 +3486,11 @@ async def run_chat():
                                             log_event("SYSTEM", f"Soft loop advisory triggered for tool: {name} ({consecutive_identical_tool_calls} identical calls)")
 
                                         # --- SUBAGENT HIDDEN THOUGHTS & ARTIFACTS LOGGING ---
+                                        SUBAGENT_TAG_TOOLS = {
+                                            "create_tool", "edit_code", "consult_adviser", "analyze_files",
+                                            "create_skill", "compact_context", "fast_decision",
+                                            "query_auxiliary_llm", "delegate_task",
+                                        }
                                         subagent_specs = [
                                             ("CODER", "coder", r"<___CODER_THOUGHTS___>(.*?)</___CODER_THOUGHTS___>", r"<___CODER_CODE___>(.*?)</___CODER_CODE___>", "GENERATED CODE / EDIT"),
                                             ("ADVISER", "adviser", r"<___ADVISER_THOUGHTS___>(.*?)</___ADVISER_THOUGHTS___>", r"<___ADVISER_REPORT___>(.*?)</___ADVISER_REPORT___>", "ADVISER REPORT"),
@@ -2579,55 +3501,58 @@ async def run_chat():
                                             ("AUXILIARY LLM", "auxiliary", r"<___AUXILIARY_THOUGHTS___>(.*?)</___AUXILIARY_THOUGHTS___>", r"<___AUXILIARY_OUTPUT___(?:\s+model=\"([^\"]*)\")?>(.*?)</___AUXILIARY_OUTPUT___>", "RAW OUTPUT"),
                                         ]
 
-                                        for agent_label, agent_key, thought_pattern, content_pattern, content_label in subagent_specs:
-                                            agent_thoughts = ""
-                                            agent_content = ""
-                                            model_tag = ""
+                                        if name in SUBAGENT_TAG_TOOLS:
+                                            for agent_label, agent_key, thought_pattern, content_pattern, content_label in subagent_specs:
+                                                agent_thoughts = ""
+                                                agent_content = ""
+                                                model_tag = ""
 
-                                            if thought_pattern:
-                                                match_t = re.search(thought_pattern, output, re.DOTALL)
-                                                if match_t:
-                                                    agent_thoughts = match_t.group(1).strip()
-                                                    output = re.sub(thought_pattern, "", output, flags=re.DOTALL).strip()
+                                                if thought_pattern:
+                                                    match_t = re.search(thought_pattern, output, re.DOTALL)
+                                                    if match_t:
+                                                        agent_thoughts = match_t.group(1).strip()
+                                                        output = re.sub(thought_pattern, "", output, flags=re.DOTALL).strip()
 
-                                            if content_pattern:
-                                                match_c = re.search(content_pattern, output, re.DOTALL)
-                                                if match_c:
-                                                    if len(match_c.groups()) == 2:
-                                                        model_tag = f" ({match_c.group(1)})" if match_c.group(1) else ""
-                                                        agent_content = match_c.group(2).strip()
+                                                if content_pattern:
+                                                    match_c = re.search(content_pattern, output, re.DOTALL)
+                                                    if match_c:
+                                                        if len(match_c.groups()) == 2:
+                                                            model_tag = f" ({match_c.group(1)})" if match_c.group(1) else ""
+                                                            agent_content = match_c.group(2).strip()
+                                                        else:
+                                                            agent_content = match_c.group(1).strip()
+                                                        output = re.sub(content_pattern, "", output, flags=re.DOTALL).strip()
+
+                                                if agent_thoughts or agent_content:
+                                                    time_str = datetime.now().strftime("%H:%M:%S")
+                                                    if len(wave) == 1:
+                                                        sub_call_num = totals_after.get(agent_key, {}).get("calls", 0)
                                                     else:
-                                                        agent_content = match_c.group(1).strip()
-                                                    output = re.sub(content_pattern, "", output, flags=re.DOTALL).strip()
+                                                        subagent_call_cursors[agent_key] = subagent_call_cursors.get(agent_key, 0) + 1
+                                                        sub_call_num = subagent_call_cursors[agent_key]
+                                                    sub_num_tag = f" #{sub_call_num}" if sub_call_num > 0 else ""
+                                                    display_label = f"{agent_label}{sub_num_tag}{model_tag}"
+                                                    log_text = f"\n[{time_str}] === {display_label} (HIDDEN) ===\n"
 
-                                            if agent_thoughts or agent_content:
-                                                time_str = datetime.now().strftime("%H:%M:%S")
-                                                if len(wave) == 1:
-                                                    sub_call_num = totals_after.get(agent_key, {}).get("calls", 0)
-                                                else:
-                                                    subagent_call_cursors[agent_key] = subagent_call_cursors.get(agent_key, 0) + 1
-                                                    sub_call_num = subagent_call_cursors[agent_key]
-                                                sub_num_tag = f" #{sub_call_num}" if sub_call_num > 0 else ""
-                                                display_label = f"{agent_label}{sub_num_tag}{model_tag}"
-                                                log_text = f"\n[{time_str}] === {display_label} (HIDDEN) ===\n"
+                                                    hide_subagent = config.VERBOSITY_MODE in ["silent", "minimal", "standard"]
 
-                                                hide_subagent = config.VERBOSITY_MODE in ["silent", "minimal", "standard"]
-
-                                                if not hide_subagent:
-                                                    print(f"\n{COLOR_ORANGE}[{time_str}] === {display_label} (HIDDEN) ==={COLOR_RESET}")
-
-                                                if agent_thoughts:
-                                                    log_text += f"<thinking>\n{agent_thoughts}\n</thinking>\n\n"
                                                     if not hide_subagent:
-                                                        print(f"{COLOR_DIM}<thinking>\n{agent_thoughts}\n</thinking>{COLOR_RESET}")
+                                                        print(f"\n{COLOR_ORANGE}[{time_str}] === {display_label} (HIDDEN) ==={COLOR_RESET}")
 
-                                                if agent_content:
-                                                    log_text += f"--- {content_label} ---\n{agent_content}\n\n"
-                                                    if not hide_subagent:
-                                                        print(f"--- {content_label} ---\n{agent_content}\n")
+                                                    if agent_thoughts:
+                                                        log_text += f"<thinking>\n{agent_thoughts}\n</thinking>\n\n"
+                                                        if not hide_subagent:
+                                                            print(f"{COLOR_DIM}<thinking>\n{agent_thoughts}\n</thinking>{COLOR_RESET}")
 
-                                                with open(LOG_FILE, "a", encoding="utf-8") as f:
-                                                    f.write(log_text.replace("\x00", ""))
+                                                    if agent_content:
+                                                        log_text += f"--- {content_label} ---\n{agent_content}\n\n"
+                                                        if not hide_subagent:
+                                                            print(f"--- {content_label} ---\n{agent_content}\n")
+
+                                                    try:
+                                                        _safe_append_session_text(LOG_FILE, log_text.replace("\x00", ""), SESSION_DIR)
+                                                    except PermissionError as sec_err:
+                                                        sys.stderr.write(f"[SECURITY NOTICE: Skipped unsafe log append: {sec_err}]\n")
 
                                         out_color = COLOR_ORANGE if name in ["create_tool", "compact_context", "create_skill", "consult_adviser", "fast_decision", "query_auxiliary_llm", "analyze_files", "execute_rest_call", "delegate_task"] else COLOR_DARK_GREEN
                                         
@@ -2670,23 +3595,38 @@ async def run_chat():
                                 # --- ESCALATING LOOP DETECTION (CHECK) ---
                                 consecutive_tool_chains += 1
 
-                                if consecutive_tool_chains >= 300:
+                                if consecutive_tool_chains >= 2000:
                                     # Hard Stop: Protect the API limits
-                                    halt_msg = f"[SYSTEM METRIC: You have executed {consecutive_tool_chains} consecutive tool chains. For safety and observability, you MUST STOP using tools now. Summarize your progress and ask the user for permission to continue.]"
+                                    if getattr(cli_args, "exit", False):
+                                        halt_msg = (
+                                            f"[SYSTEM METRIC: You have executed {consecutive_tool_chains} consecutive tool chains in unattended mode (-x). "
+                                            f"For safety and observability, you MUST wrap up now: ensure your current deliverables are written to /app/workspace/outputs/ "
+                                            f"and output a final summary without calling more tools.]"
+                                        )
+                                    else:
+                                        halt_msg = f"[SYSTEM METRIC: You have executed {consecutive_tool_chains} consecutive tool chains. For safety and observability, you MUST STOP using tools now. Summarize your progress and ask the user for permission to continue.]"
                                     messages = load_history()
                                     messages = [msg for msg in messages if not (msg.get("role") == "user" and "[SYSTEM METRIC: You have executed" in str(msg.get("content")))]
                                     messages.append({"role": "user", "content": halt_msg})
                                     save_history(messages)
-                                    print(f"\n{COLOR_YELLOW}[SYSTEM: Hard pause triggered ({consecutive_tool_chains} chains). Forcing Brain to wait for user.]{COLOR_RESET}", flush=True)
+                                    print(f"\n{COLOR_YELLOW}[SYSTEM: Hard pause triggered ({consecutive_tool_chains} chains). Forcing Brain to wrap up.]{COLOR_RESET}", flush=True)
                                     log_event("SYSTEM", halt_msg)
                                     consecutive_tool_chains = 0
                                 
-                                elif consecutive_tool_chains > 0 and consecutive_tool_chains % 100 == 0:
+                                elif consecutive_tool_chains > 0 and consecutive_tool_chains % 500 == 0:
                                     messages = load_history()
                                     # Sweep old soft-pauses before saving so they never accumulate
                                     messages = [msg for msg in messages if not (msg.get("role") == "user" and "[SYSTEM METRIC: You have executed" in str(msg.get("content")))]
                                     # Soft Reflection: Ask the AI to evaluate itself
-                                    eval_msg = f"[SYSTEM METRIC: You have executed {consecutive_tool_chains} consecutive tool chains. Please review your recent actions. Are you making steady progress, or are you stuck in an error loop? If you are stuck or repeatedly failing, STOP using tools and ask the user for input. If you are making legitimate progress, continue.]"
+                                    if getattr(cli_args, "exit", False):
+                                        eval_msg = (
+                                            f"[SYSTEM METRIC: You have executed {consecutive_tool_chains} consecutive tool chains in unattended mode (-x). "
+                                            f"Please review your recent actions. Are you making steady progress, or are you stuck in an error loop? "
+                                            f"If you are stuck or repeatedly failing, pivot your strategy or call 'consult_adviser'—do NOT stop to ask the user for input "
+                                            f"since no interactive user is present. If you are making legitimate progress, continue.]"
+                                        )
+                                    else:
+                                        eval_msg = f"[SYSTEM METRIC: You have executed {consecutive_tool_chains} consecutive tool chains. Please review your recent actions. Are you making steady progress, or are you stuck in an error loop? If you are stuck or repeatedly failing, STOP using tools and ask the user for input. If you are making legitimate progress, continue.]"
                                     messages.append({"role": "user", "content": eval_msg})
                                     save_history(messages)
                                     print(f"\n{COLOR_YELLOW}[SYSTEM: Soft pause triggered ({consecutive_tool_chains} chains). Prompting Brain to self-evaluate.]{COLOR_RESET}", flush=True)
@@ -2699,23 +3639,10 @@ async def run_chat():
                                 
                                 messages = load_history()
                                 # Reconcile pending tool_calls to maintain valid assistant->tool message structure
-                                if messages:
-                                    for msg in reversed(messages):
-                                        if msg.get("role") == "assistant":
-                                            if msg.get("tool_calls"):
-                                                existing_tc_ids = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
-                                                for tc in msg["tool_calls"]:
-                                                    tc_id = tc.get("id")
-                                                    if tc_id and tc_id not in existing_tc_ids:
-                                                        messages.append({
-                                                            "role": "tool",
-                                                            "tool_call_id": tc_id,
-                                                            "name": tc.get("function", {}).get("name", "unknown"),
-                                                            "content": "[INTERRUPTED: Tool execution cancelled by user (Ctrl+C)]"
-                                                        })
-                                            break
-                                        elif msg.get("role") == "user":
-                                            break
+                                reconcile_dangling_tool_calls(
+                                    messages,
+                                    "[INTERRUPTED: Tool execution cancelled by user (Ctrl+C)]",
+                                )
 
                                 messages.append({
                                      "role": "user", 
@@ -2723,9 +3650,66 @@ async def run_chat():
                                  })
                                 save_history(messages)
                                 break
+
+                        # --- WRITE CLEAN TURN/SESSION SUMMARY JSON (state/last_run_summary.json) ---
+                        interactive_turn_in_progress = False
+                        if cli_prompt and cli_prompt_consumed and not fatal_api_failure:
+                            cli_prompt_completed = True
+                        if not fatal_api_failure:
+                            consecutive_container_crashes = 0
+                        state_dir = os.path.join(SESSION_DIR, "state")
+                        totals = config.get_token_totals(state_dir)
+                        tool_totals = config.get_tool_totals(state_dir)
+                        total_calls = tool_totals.get("total_calls", 0)
+                        by_tool = tool_totals.get("by_tool", {})
+                        brain_turns_total = totals.get("brain", {}).get("calls", 0) if totals else 0
+                        turn_total_time = time.time() - turn_start_time
+                        max_ctx = getattr(config, "MAX_CONTEXT_TOKENS", 120000)
+                        tokens_for_ctx = last_actual_prompt_tokens if last_actual_prompt_tokens > 0 else current_token_estimate
+                        ctx_pct = (tokens_for_ctx / max_ctx * 100) if max_ctx else 0.0
+
+                        try:
+                            cur_msgs = load_history()
+                            asst_contents = [
+                                str(m.get("content") or "").strip()
+                                for m in cur_msgs
+                                if m.get("role") == "assistant" and str(m.get("content") or "").strip()
+                            ]
+                            final_resp = asst_contents[-1] if asst_contents else ""
+                            pre_audit_resp = asst_contents[-2] if len(asst_contents) >= 2 else ""
+                            outputs_dir = os.path.join(SESSION_DIR, "outputs")
+                            out_files = sorted(os.listdir(outputs_dir)) if os.path.exists(outputs_dir) else []
+                            summary_payload = {
+                                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "session_id": active_session.removeprefix("Session_ID_"),
+                                "active_session": active_session,
+                                "session_dir": SESSION_DIR,
+                                "log_file": LOG_FILE,
+                                "host_input_dir": config.HOST_INPUT_DIR,
+                                "output_files": out_files,
+                                "final_response": final_resp,
+                                "pre_audit_response": pre_audit_resp if (pre_audit_resp and len(pre_audit_resp) > len(final_resp)) else None,
+                                "metrics": {
+                                    "brain_turns": brain_turns_total,
+                                    "total_tool_calls": total_calls,
+                                    "tools_by_name": by_tool,
+                                    "turn_wall_time_seconds": round(turn_total_time, 2),
+                                    "turn_llm_time_seconds": round(turn_llm_time, 2),
+                                    "turn_tool_time_seconds": round(turn_tool_time, 2),
+                                    "context_tokens": tokens_for_ctx,
+                                    "context_percent": round(ctx_pct, 1),
+                                    "token_totals": totals,
+                                }
+                            }
+                            _safe_atomic_write_session_text(
+                                os.path.join(state_dir, "last_run_summary.json"),
+                                json.dumps(summary_payload, indent=2),
+                                SESSION_DIR,
+                            )
+                        except Exception:
+                            pass
+
                         if config.VERBOSITY_MODE != "silent":
-                            state_dir = os.path.join(SESSION_DIR, "state")
-                            totals = config.get_token_totals(state_dir)
                             if totals:
                                 totals_parts = []
                                 for agent, details in totals.items():
@@ -2744,20 +3728,11 @@ async def run_chat():
                                 totals_parts.append(grand_str)
                                 print(f"\n{COLOR_YELLOW}[Session Tokens: {' | '.join(totals_parts)}]{COLOR_RESET}")
 
-                            tool_totals = config.get_tool_totals(state_dir)
-                            total_calls = tool_totals.get("total_calls", 0)
-                            by_tool = tool_totals.get("by_tool", {})
                             if total_calls > 0 and by_tool:
                                 breakdown_parts = [f"{t}: {c}" for t, c in sorted(by_tool.items(), key=lambda x: -x[1])]
                                 breakdown_str = f" ({', '.join(breakdown_parts)})"
                             else:
                                 breakdown_str = ""
-
-                            brain_turns_total = totals.get("brain", {}).get("calls", 0) if totals else 0
-                            turn_total_time = time.time() - turn_start_time
-                            max_ctx = getattr(config, "MAX_CONTEXT_TOKENS", 120000)
-                            tokens_for_ctx = last_actual_prompt_tokens if last_actual_prompt_tokens > 0 else current_token_estimate
-                            ctx_pct = (tokens_for_ctx / max_ctx * 100) if max_ctx else 0.0
 
                             tools_summary_line = (
                                 f"[Brain Turns: {brain_turns_total} | Session Tools: {total_calls} calls{breakdown_str} | "
@@ -2768,39 +3743,44 @@ async def run_chat():
                                 print(f"\n{COLOR_YELLOW}{tools_summary_line}{COLOR_RESET}")
                             else:
                                 print(f"{COLOR_YELLOW}{tools_summary_line}{COLOR_RESET}")
-                                
+
+                        if quit_app or fatal_api_failure:
+                            break
+
                     # Clean up any active external MCP sessions
                     for s_data in list(active_ext_servers.values()):
                         try:
                             await s_data["cmd_queue"].put({"action": "close"})
                             await asyncio.wait_for(s_data["task"], timeout=2.0)
                         except Exception:
-                            pass
+                            if not s_data["task"].done():
+                                s_data["task"].cancel()
+                                await asyncio.gather(s_data["task"], return_exceptions=True)
                     active_ext_servers.clear()
                     ext_tool_router.clear()
                                 
         # 3. CATCH DEAD CONTAINERS AND RESTART
         except (KeyboardInterrupt, asyncio.CancelledError):
+            user_interrupted = True
             print(f"\n{COLOR_YELLOW}[SYSTEM] Process interrupted by user. Shutting down sandbox cleanly...{COLOR_RESET}")
             quit_app = True
             break
         except Exception as e:
-            # Check if this exception was caused by a user interrupt or broken pipe during cancellation
-            is_interrupt = False
-            if type(e).__name__ in ["BaseExceptionGroup", "ExceptionGroup"] and hasattr(e, "exceptions"):
+            # Only treat real KeyboardInterrupt / CancelledError (never BrokenResourceError / ClosedResourceError from container death) as user interrupts
+            is_interrupt = user_interrupted
+            if not is_interrupt and type(e).__name__ in ["BaseExceptionGroup", "ExceptionGroup"] and hasattr(e, "exceptions"):
                 is_interrupt = any(
                     isinstance(sub, (KeyboardInterrupt, asyncio.CancelledError)) or
-                    type(sub).__name__ in ["KeyboardInterrupt", "CancelledError", "BrokenResourceError", "ClosedResourceError"]
+                    type(sub).__name__ in ["KeyboardInterrupt", "CancelledError"]
                     for sub in e.exceptions
                 )
-            elif type(e).__name__ in ["BrokenResourceError", "ClosedResourceError"]:
-                is_interrupt = True
 
             if is_interrupt:
                 print(f"\n{COLOR_YELLOW}[SYSTEM] Process interrupted by user. Shutting down sandbox cleanly...{COLOR_RESET}")
                 quit_app = True
                 break
 
+            consecutive_container_crashes += 1
             # Unwraps ExceptionGroups to print the real underlying API/network failures
             if type(e).__name__ in ["BaseExceptionGroup", "ExceptionGroup"] and hasattr(e, "exceptions"):
                 print(f"\n{COLOR_RED}[CRASH DETECTED] Wrapped Exception Group Context Triggered:{COLOR_RESET}")
@@ -2814,8 +3794,23 @@ async def run_chat():
                 print(f"{COLOR_YELLOW}--- TRACEBACK ---{COLOR_RESET}")
                 traceback.print_exc()
                 print(f"{COLOR_YELLOW}-----------------{COLOR_RESET}")
-                print(f"\n{COLOR_YELLOW}[SYSTEM] Sandbox connection dropped or API failed. Restarting loop...{COLOR_RESET}")
+
+            if consecutive_container_crashes > MAX_CONTAINER_CRASH_RESTARTS:
+                print(f"\n{COLOR_RED}[SYSTEM] Sandbox failed {consecutive_container_crashes} consecutive times (max restarts={MAX_CONTAINER_CRASH_RESTARTS}). Aborting cleanly.{COLOR_RESET}")
+                fatal_api_failure = True
+                quit_app = True
+                break
+            print(f"\n{COLOR_YELLOW}[SYSTEM] Sandbox connection dropped ({consecutive_container_crashes}/{MAX_CONTAINER_CRASH_RESTARTS}). Restarting loop...{COLOR_RESET}")
             await asyncio.sleep(1)
+
+    for srv in host_port_bridge_servers:
+        try:
+            srv.close()
+            await srv.wait_closed()
+        except Exception:
+            pass
+    if fatal_api_failure:
+        sys.exit(1)
 
 if __name__ == "__main__":
     try:

@@ -1,6 +1,6 @@
 # SMRTk — Complete Development History & Architectural Evolution
 
-> **From a Minimal Sandboxed Chat Harness (*AI-Forge-Sandbox*) to a Full-Scale Autonomous Multi-Agent Research Toolkit (Pre-Research Edition $\rightarrow$ v42.3)**
+> **From a Minimal Sandboxed Chat Harness (*AI-Forge-Sandbox*) to a Full-Scale Autonomous Multi-Agent Research Toolkit (Pre-Research Edition $\rightarrow$ v49.0)**
 
 ---
 
@@ -8,7 +8,7 @@
 
 **SMRTk** (*Sandboxed Multi-Agent Research Toolkit*) evolved across two major eras:
 1. **Pre-Research Edition (*AI-Forge-Sandbox*, v1.0 – v2.1)**: Where the foundational zero-trust rootless Podman architecture, LiteLLM proxy airlock, hierarchical tool/memory registries, and the initial 3-agent split (*Brain, Coder, Summarizer*) were forged.
-2. **Research Edition $\rightarrow$ SMRTk (Step 1 / v1 $\rightarrow$ Step 14 / v42.3)**: Where the sandbox evolved through **42 major and minor architectural iterations** (spanning over 100 incremental refinements) into a fault-tolerant, multi-modal, polyglot research platform capable of autonomous tool creation, zero-context vector database indexing, surgical Git-backed code editing, external MCP orchestration, headless stealth web research, structural biology visualization, and asynchronous multi-agent background execution.
+2. **Research Edition $\rightarrow$ SMRTk (Step 1 / v1 $\rightarrow$ Step 19 / v49.0)**: Where the sandbox evolved through **49 major and minor architectural iterations** (spanning over 140 incremental refinements) into a fault-tolerant, multi-modal, polyglot research platform capable of autonomous tool creation, zero-context vector database indexing, surgical Git-backed code editing, external MCP orchestration, headless stealth web research, structural biology visualization, asynchronous multi-agent background execution, and hardened defense-in-depth security compliance.
 
 This document chronicles **every major architectural milestone as well as the smaller engineering tweaks, bug fixes, security hardenings, and behavioral prompt refinements** in sequential order—highlighting **what was added** and **what new capabilities each step unlocked**.
 
@@ -16,16 +16,16 @@ This document chronicles **every major architectural milestone as well as the sm
 
 ## At-a-Glance Evolution Summary
 
-| Metric / Capability | Pre-Research Edition (`AI-Forge-Sandbox`) | Initial Research Edition (Step 1 / v1) | Current SMRTk Architecture (Step 14 / v42.3) |
+| Metric / Capability | Pre-Research Edition (`AI-Forge-Sandbox`) | Initial Research Edition (Step 1 / v1) | Current SMRTk Architecture (Step 19 / v49.0) |
 | :--- | :--- | :--- | :--- |
 | **Core Files** | `chat_overseer.py`, `god_tools.py`, `config.py`, `Containerfile` | `chat_overseer.py`, `god_tools.py`, `config.py`, scientific `Containerfile` | `smrtk.py`, `sandbox_tools.py`, `config.py`, `llm_config.py`, `mcp_config.py`, `chimerax_mcp_server.py`, `Containerfile`, `setup_wsl2.sh`, `run_tests.sh` |
 | **Specialized Agent Roles** | **3** (*Brain, Coder, Summarizer*) | **3** (*Brain, Coder, Summarizer*) | **8** (*Brain, Coder, Summarizer, Adviser, Analyst, Architect, Decider, Auxiliary/Universal LLM*) |
-| **Built-in Sandbox Tools** | **6** (`view_tool_registry`, `execute_bash`, `view_memory_registry`, `read_memory`, `compress_and_store_context`, `forge_and_register_tool`) | **6** (same 6 tools + Bioconda & scientific CLI binaries) | **22** core tools + dynamic Host MCP tools + dynamic on-demand Host Skills |
+| **Built-in Sandbox Tools** | **6** (`view_tool_registry`, `execute_bash`, `view_memory_registry`, `read_memory`, `compress_and_store_context`, `forge_and_register_tool`) | **6** (same 6 tools + Bioconda & scientific CLI binaries) | **23** core tools + dynamic Host MCP tools + dynamic on-demand Host Skills (all 30 MCP tools fully annotated per MCP spec) |
 | **Supported Tool Languages** | Python only (`py_compile`) | Python only (`py_compile`) | Polyglot: **Python, JavaScript, TypeScript, Rust, C++** with language-specific compilation & `--help` behavioral smoke tests |
 | **Execution Concurrency** | Strictly synchronous, 1 tool at a time | Strictly synchronous, 1 tool at a time | **Parallel multi-tool execution waves** (up to 30/wave) + **18 concurrent background jobs** (9 Bash + 9 Sub-Agent tasks) |
 | **Context Window Management** | 32k $\rightarrow$ 60k limit; 2-step strict JSON schema compaction | 60k limit; 2-part *Current State + Active Plan* compaction | **120k token budget** with live fuel gauge, dynamic tokenizer calibration, SHA-1 historical tool pruning (>10 turns), pointer attachments, and 2-step targeted handoff compaction |
 | **Data & Multimodal Support** | Plain text stdout only (5,000-char truncation) | Plain text + pre-installed `pdftotext`, `tesseract`, `ffmpeg`, `pandoc` | **Images (Vision), PDFs, Video keyframes, Audio metadata**, SQLite + `sqlite-vec` vector search, headless DOM + scholarly metadata |
-| **Security & Reliability** | Air-gapped WSL2 + Rootless Podman + LiteLLM API key proxy | Added NVIDIA GPU passthrough + 50% VRAM cap + system prompt re-injection | **Zero-Trust Sandbox**: C-level SQLite authorizer, SSRF DNS/IP firewall + Playwright route interception, bash `rm`/`unlink` overrides, 40% file-shrink guard, read-only container layers, and ChimeraX command firewall |
+| **Security & Reliability** | Air-gapped WSL2 + Rootless Podman + LiteLLM API key proxy | Added NVIDIA GPU passthrough + 50% VRAM cap + system prompt re-injection | **Zero-Trust Sandbox**: Host-isolated MCP state, MCP safety annotations, sanitized `llm_config.py` mount, C-level SQLite authorizer, SSRF/redirect/port firewall, bash `rm`/`unlink` overrides, 40% file-shrink guard, symlink `realpath` checks, and hardened ChimeraX firewall |
 
 ---
 
@@ -46,7 +46,12 @@ This document chronicles **every major architectural milestone as well as the sm
 12. [Step 12 (v33 – v34.9): The Decider (`fast_decision`), External Host MCP Ecosystem (`mcp_config.py`, `manage_external_mcp`) & Hardened UCSF ChimeraX Bridge](#step-12-v33--v349-the-decider-fast_decision-external-host-mcp-ecosystem-mcp_configpy-manage_external_mcp--hardened-ucsf-chimerax-bridge)
 13. [Step 13 (v35 – v38.1): Generalized REST Escape Hatch (`execute_rest_call`), Full Multimodal Pipelines, Telemetry & Fuel Gauge, and Concurrent Multi-Tool Execution Waves](#step-13-v35--v381-generalized-rest-escape-hatch-execute_rest_call-full-multimodal-pipelines-telemetry--fuel-gauge-and-concurrent-multi-tool-execution-waves)
 14. [Step 14 (v39 – v42.3): SMRTk Architecture Refactor, Automated Benchmark Suite (`run_tests.sh`), On-Demand Host Skills Library & Asynchronous Background Execution](#step-14-v39--v423-smrtk-architecture-refactor-automated-benchmark-suite-run_testssh-on-demand-host-skills-library--asynchronous-background-execution)
-15. [Complete Reference: Agent Roles, Tools & Safety Layers](#complete-reference-agent-roles-tools--safety-layers)
+15. [Step 15 (v43.0): External MCP Security Audit Hardening, Industry-Standard Tool Annotations, Host-Isolated MCP State & SSRF/ChimeraX Tightening](#step-15-v430-external-mcp-security-audit-hardening-industry-standard-tool-annotations-host-isolated-mcp-state--ssrfchimerax-tightening)
+16. [Step 16 (v46.0): Deep Security Audit Hardening, Host Symlink Containment, Full SSRF/SQLite/ChimeraX Lockdown & Two-Stage Host Bridge](#step-16-v460-deep-security-audit-hardening-host-symlink-containment-full-ssrfsqlitechimerax-lockdown--two-stage-host-bridge)
+17. [Step 17 (v47.0): Blind Audit Hardening — Staged `O_NOFOLLOW` Skill Mounting, `PYTHONPATH` Isolation, `httpx` DNS Pinning, Bridge Peer Filtering & Installer Hygiene](#step-17-v470-blind-audit-hardening--staged-o_nofollow-skill-mounting-pythonpath-isolation-httpx-dns-pinning-bridge-peer-filtering--installer-hygiene)
+18. [Step 18 (v48.0): Full Host `fd`-Level Session I/O, Playwright `route.fulfill` SSRF Pinning, `PYTHONNOUSERSITE=1` & Wrapper Env Sync](#step-18-v480-full-host-fd-level-session-io-playwright-routefulfill-ssrf-pinning-pythonnousersite1--wrapper-env-sync)
+19. [Step 19 (v49.0): Multi-Round Cold-Start Reliability & Security Hardening, MCP Pipe/Timeout Alignment, Confluence Guard Lockdown & 100-Test Benchmark Suite](#step-19-v490-multi-round-cold-start-reliability--security-hardening-mcp-pipetimeout-alignment-confluence-guard-lockdown--100-test-benchmark-suite)
+20. [Complete Reference: Agent Roles, Tools & Safety Layers](#complete-reference-agent-roles-tools--safety-layers)
 
 ---
 
@@ -466,20 +471,126 @@ Before the specialized *Research Edition* was created, the project began as **`A
 
 ---
 
+## Step 15 (v43.0): External MCP Security Audit Hardening, Industry-Standard Tool Annotations, Host-Isolated MCP State & SSRF/ChimeraX Tightening
+
+### Main Milestones
+* **Industry-Standard MCP Tool Safety Annotations Across All 30 Tools (`sandbox_tools.py`, `chimerax_mcp_server.py`, `mock_mcp_server.py`)**:
+  * Added explicit Model Context Protocol specification `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to every `@mcp.tool()` definition across all three MCP server modules (23 tools in `sandbox_tools.py`, 5 in `chimerax_mcp_server.py`, and 2 in `mock_mcp_server.py`).
+  * **What this allowed**: Eliminated the MCP specification's worst-case unannotated fallback defaults (`destructiveHint=True, openWorldHint=True`) that caused automated MCP security scanners (such as M8ven) to grade the servers as unsafe, while providing downstream MCP clients and orchestrators accurate read-only, idempotency, and open-world metadata.
+* **Host-Isolated MCP Session State & Resume Confirmation Gate (`smrtk.py`)**:
+  * Moved `active_mcp_servers.json` out of the container-writable `/app/workspace/state/` mount into a dedicated host-only directory (`./sessions/.host_state/<Session_ID>_active_mcp_servers.json`).
+  * Added interactive user confirmation (`[y/N]`) when reconnecting dynamic (`is_dynamic`) or confirmation-gated (`require_confirmation`) MCP servers on session resumption.
+  * **What this allowed**: Closed a cross-session sandbox escape vector where untrusted code inside the container could modify `active_mcp_servers.json` to plant a malicious host `stdio` command on the next session restart.
+* **Explicit Host Port Whitelist (`WHITELISTED_HOST_PORTS`), Two-Stage Ephemeral WSL2 Gateway Bridge & Redirect SSRF Protection (`llm_config.py`, `smrtk.py`, `sandbox_tools.py`)**:
+  * Added `WHITELISTED_HOST_PORTS = [4000, 64165, 64100, 3000]` in `llm_config.py` alongside a two-stage `asyncio` TCP bridge across `smrtk.py` (`_start_whitelisted_host_port_bridges`) and `sandbox_tools.py` (`_start_container_localhost_bridges`). On the WSL2 host, `smrtk.py` binds ephemeral gateway ports (`10.255.255.254:<ephemeral_port>` $\rightarrow$ `127.0.0.1:<target_port>`, bypassing the WSL2 kernel's `inet_bind` `EADDRINUSE` block when Windows 11 processes like `ssh.exe` hold `<target_port>`), while inside the container `sandbox_tools.py` binds `127.0.0.1:<target_port>` and `::1:<target_port>` (also serving `host.containers.internal`) and forwards them to the host's ephemeral bridge ports. This enables Podman containers running with `slirp4netns:allow_host_loopback=false` to reach Windows 11 SSH tunnels (e.g., ports `64165`, `64100`, `3000`) and WSL2 services (`4000`) on both `localhost` and `host.containers.internal` while keeping non-whitelisted host ports (such as ChimeraX `21049`) unreachable from the container.
+  * Added `BLOCKED_HOST_PORTS` (`21, 22, 23, 25, 111, 135, 137–139, 445, 2049, 2375, 2376, 3389, 5985, 5986, 21049`) and `validate_outbound_endpoint` (enforcing `WHITELISTED_HOST_PORTS` on host targets) across both `execute_rest_call` and custom endpoints in `query_auxiliary_llm`.
+  * Enforced `http`/`https` schemes, blocked link-local/cloud metadata (`169.254.169.254`), and attached an `httpx` response event hook (`_validate_redirect_hook`) that validates every `3xx` redirect hop so an external URL cannot redirect into `localhost`, `host.containers.internal`, or private RFC1918 networks.
+  * **What this allowed**: Allowed the sandbox to freely reach external web URLs and explicitly whitelisted host/SSH-tunneled LLM ports (`4000, 64165, 64100, 3000`) on both `localhost` and `host.containers.internal` while blocking container-to-host probing of non-whitelisted ports, SSH, SMB, Docker/Podman daemons, ChimeraX REST (`21049`), and redirect-based SSRF.
+* **Tightened ChimeraX FastMCP Firewall (`chimerax_mcp_server.py`)**:
+  * Removed raw `save` from `SAFE_CHIMERAX_VERBS` in `cx_run_command` so all renders must flow through the sandboxed `cx_save_image` tool (which enforces safe image extensions and clamps `width`/`height` between `64` and `8192`).
+  * Expanded `DANGEROUS_EXTS` to block ChimeraX command/session formats (`.cxc`, `.chimerax`, `.cxs`, `.defattr`, `.bld`, `.pyc`, etc.), added `validate_structure_specifier` to reject remote URLs (`http/https/ftp/file`) in `open` / `cx_open_structure`, and updated `validate_command` to strip all leading atom-specifier tokens (`#`, `/`, `:`, `@`) before verb validation.
+
+### Tweaks & Refinements
+* **Default Localhost (`127.0.0.1`) Binding on Host SSE Servers**: Changed default `--host` on `chimerax_mcp_server.py` and `mock_mcp_server.py` from `0.0.0.0` to `127.0.0.1` so SSE bridges are not exposed on LAN/Wi-Fi interfaces unless `--host 0.0.0.0` is explicitly passed.
+* **AST-Sanitized `llm_config.py` Container Mount (`_prepare_sanitized_llm_config`)**: Preserved read-only `/app/*.py` mounts (`:ro,Z,nosuid,nodev`) for agent self-auditing while mounting an AST-sanitized copy of `llm_config.py` from `./sessions/.host_state/` that masks any non-placeholder local API keys.
+* **Symlink Containment (`os.path.realpath`) Across Workspace File/DB Tools**: Upgraded `query_sqlite_db`, `batch_generate_embeddings`, `read_memory`, and `execute_rest_call` (`response_filepath`) from `os.path.abspath` to `os.path.realpath` + `os.path.commonpath` so symlinks inside `/app/workspace` cannot point outside workspace boundaries.
+* **Multi-Question Schema Normalization in `fast_decision`**: Extended `fast_decision` so `custom_questions` entries automatically normalize `"boolean"`/`"bool"` $\rightarrow$ `"noul"`, `"options"`/`"levels"` $\rightarrow$ `"criteria"`, list-of-strings on `"choice"` $\rightarrow$ `{opt: None}`, and default 5-level rubrics on `"score"`.
+
+---
+
+## Step 16 (v46.0): Deep Security Audit Hardening, Host Symlink Containment, Full SSRF/SQLite/ChimeraX Lockdown & Two-Stage Host Bridge
+
+### Main Milestones
+* **Host-Side Symlink Containment & Arbitrary File-Read Closure (`smrtk.py`, `config.py`)**:
+  * Closed a container-to-host file read vector in `_container_to_host_path` and `harvest_background_jobs` by requiring `/app/workspace/state/jobs/` prefixes and full path-component symlink validation (`_assert_safe_session_path`).
+  * Added `_assert_safe_session_path` across all host `SESSION_DIR` reads/writes (`LOG_FILE`, `save_history`, `compact_historical_tool_outputs`, `last_run_summary.json`, and `install_host_skills`/`uninstall_session_skills`) and `_safe_state_path` + `_acquire_state_lock` + PID/thread-unique atomic JSON writes in `config.py` (`token_usage.json`, `tool_usage.json`, `bg_jobs.json`, refusing unlocked writes).
+  * Hardened `save_session_skill_to_host` to recursively reject any symlinks inside exported skill directories, and gated `manage_skills(action="save")` behind interactive `[y/N]` user confirmation (automatically denied in `-x` mode).
+* **Fail-Closed `llm_config.py` Serializer & `manage_external_mcp` Anti-Override Gate (`smrtk.py`)**:
+  * Replaced the fragile regex in `_prepare_sanitized_llm_config` with deep-copied Python data serialization (`pprint`) that redacts non-placeholder `api_key` and `default_api_key` fields across all nesting depths and providers, failing closed on write errors.
+  * Blocked URL overrides on pre-configured MCP server IDs in `manage_external_mcp`, enforced tamper checks (`config_tampered`) on session resume, and replaced naive `"host"` substring replacement with parsed hostname translation (`_resolve_mcp_url_aliases`) so `localhost` URLs are never mangled.
+* **Comprehensive SSRF, SQLite Extension & ChimeraX Firewall Lockdown (`sandbox_tools.py`, `chimerax_mcp_server.py`)**:
+  * Upgraded `validate_outbound_endpoint` and `is_safe_web_url` with trailing-dot normalization, DNS resolution (`socket.getaddrinfo`), IPv4-mapped IPv6 unwrapping (`::ffff:127.0.0.1`), numeric IP encoding defenses (`127.1`, decimal/hex/octal), and strict blocking of all non-global/CGNAT/gateway IPs unless explicitly targeting an allowed host alias on a whitelisted port.
+  * Wired `_make_redirect_hook` into `query_auxiliary_llm` (`list_models`/`chat`) and `delegate_task` (`auxiliary`) with deterministic client closing, validated remote URLs in `build_multimodal_content`, and expanded `fetch_webpage` Playwright filtering to all `http`/`https` subresource/`fetch`/XHR requests.
+  * Updated `query_sqlite_db` and `batch_generate_embeddings` to connect strictly to `resolved_db` and immediately call `enable_load_extension(False)` after `sqlite_vec.load(...)`.
+  * Tightened `chimerax_mcp_server.py` (`validate_structure_specifier`) with `shlex.split` single-token enforcement, Windows UNC rejection (`\\...`, `//...`), `alias`/`perframe` keyword blocking, and strict `my_host_input` realpath containment for local structure files.
+* **Host Network Tightening & Root-Owned Container Runtime (`setup_wsl2.sh`, `Containerfile`, docs, `LICENSE`)**:
+  * Switched LiteLLM bindings in `setup_wsl2.sh` and SubAgent setup guides from `0.0.0.0` to `127.0.0.1` (relying on `smrtk.py`'s `asyncio.Semaphore(64)`-capped, 1800s-timeout two-stage host bridge for container access), eliminated `eval` hazards in `setup_wsl2.sh`, pinned the `Containerfile` base image by manifest digest with `root:root` read-only `/app/.pixi` locking, added a root MIT `LICENSE`, and updated outdated tool references in `tests.tsv`.
+
+### Tweaks & Refinements
+* **`fast_decision` `custom_questions` Wire Normalization (`sandbox_tools.py`)**: Popped extraneous `decision_type`, defaulted per-question `instructions`, sorted numeric dict keys numerically, capped `image_filepaths` at 10 MB, and rejected empty schemas.
+* **Tool Concurrency, Timeouts & Reliability (`sandbox_tools.py`, `smrtk.py`)**: Fixed `execute_rest_call` upload handle leaks and `reasoning_tokens` dict extraction; added subprocess timeouts and prior-code restoration on final retry failure in `create_tool`; fixed `execute_bash` `timeout_seconds: Optional[int] = None`, foreground 1..600s clamp, `shred` bash function interceptor, and global git option skipping before `rm`; offloaded `analyze_files` `ffmpeg`/`ffprobe`/`pdftotext` calls to `asyncio.to_thread` with unique `uuid` tempfiles; wrapped `store_memory` in `_WORKSPACE_STATE_LOCK`; checked `write_file` forbidden extensions on `resolved_path`; updated MCP annotations across 7 tools; added CLI profile index bounds checks; and separated registry readers/writers in `_can_join_wave`.
+
+---
+
+## Step 17 (v47.0): Blind Audit Hardening — Staged `O_NOFOLLOW` Skill Mounting, `PYTHONPATH` Isolation, `httpx` DNS Pinning, Bridge Peer Filtering & Installer Hygiene
+
+### Main Milestones
+* **Host-Boundary Symlink, FIFO & `PYTHONPATH` Hardening (`smrtk.py`, `config.py`, `Antigravity_SubAgent_Setup.md`, `OpenCode_SubAgent_Setup.md`)**:
+  * Replaced `shutil.copytree(..., dirs_exist_ok=True)` in `install_host_skills` and `save_session_skill_to_host` with staged `O_NOFOLLOW | O_EXCL` regular-file copies (`_safe_copy_tree_staged`) and symlink-safe directory removal (`_safe_rmtree_no_follow`), neutralizing container-planted symlink overwrite vectors inside `/app/workspace/skills/`.
+  * Removed writable `/app/workspace/custom_packages` from `sandbox_tools.py`'s `PYTHONPATH` launch environment (`PYTHONPATH=/app`), preventing module shadowing of privileged MCP guards while keeping `custom_packages` scoped to tool child processes.
+  * Added startup `SESSION_DIR` symlink checks before `os.makedirs`, `O_NOFOLLOW | O_NONBLOCK` + `S_ISREG` file readers across `config.py` and `smrtk.py` (with bounded tail reads in `harvest_background_jobs`), broadened `_redact_sensitive_keys` to cover `authorization`, `token`, `secret`, `password`, and `x-api-key`, and replaced `cp -a` in `smrtk-agent` wrapper docs with symlink-safe regular-file copying.
+* **Host Bridge, MCP Confirmation & ChimeraX Firewall Closures (`smrtk.py`, `chimerax_mcp_server.py`)**:
+  * Enforced source peer-IP filtering (`127.0.0.1`, `::1`, gateway IP) in `smrtk.py`'s host TCP bridge, full `stdio` command/args/env confirmation display (`_format_mcp_target_summary`), pre-configured `tool_prefix` anti-override + reserved tool name collision checks (`connect_external_mcp`), and sub-agent-scoped sentinel tag stripping.
+  * Hardened `chimerax_mcp_server.py` against non-ASCII/control line separators (`\x0b`, `\x0c`, `\x1c`–`\x1e`, `\x85`, `\u2028`, `\u2029`), added Windows UNC path translation (`translate_structure_specifier_for_windows`) for validated local `my_host_input` files, added dangling-symlink `O_NOFOLLOW` checks and `uuid` temp filenames in `save_image`, and switched fallback distro naming to `WSL_DISTRO_NAME` / `Ubuntu`.
+* **Network TOCTOU Pinning, Skill Guardrails, Concurrency & Installer Fixes (`sandbox_tools.py`, `confluence_wiki.py`, `setup_wsl2.sh`, `.gitignore`)**:
+  * Added `_SSRFSafeNetworkBackend` DNS-pinning `httpx` transport to mitigate DNS-rebinding TOCTOU and attached `_playwright_ssrf_route_handler` to `search_web()`.
+  * Enforced strict origin matching + manual redirect origin verification and unscoped `raw-get` collection guards (`/rest/api/content`, `/rest/api/space`) in `confluence_wiki.py`.
+  * Fixed C++ `g++` link error reporting and missing `archive/` creation in `create_tool`/`edit_code`, `uuid`-scoped `.edit_check_` files in `edit_code`, `asyncio.to_thread` chunked DB locking in `batch_generate_embeddings`, and `%f` memory naming in `compact_context`.
+  * Fixed `-y` Phase 1 $\rightarrow$ Phase 2 forwarding in `setup_wsl2.sh`, switched API key prompts to masked `read -rs` stored in `0600` `~/.smrtk_llm.env`, deduplicated `config.yaml` model aliases, escaped `model_alias` with `json.dumps`, added `--locked --manifest-path /app/pixi.toml` to the container self-test, and hardened `.gitignore`.
+
+---
+
+## Step 18 (v48.0): Full Host `fd`-Level Session I/O, Playwright `route.fulfill` SSRF Pinning, `PYTHONNOUSERSITE=1` & Wrapper Env Sync
+
+### Main Milestones
+* **Complete Host `fd`-Level Session I/O & `dir_fd` Directory Cleanup (`smrtk.py`, `config.py`)**:
+  * Closed every remaining FIFO DoS and TOCTOU window across `smrtk.py` host file operations by adding `_safe_atomic_write_session_text` (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`) and `_safe_append_session_text` (`O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK` + `S_ISREG`) and routing `load_history`, `save_history`, `save_active_skills_state`, `compact_historical_tool_outputs` (`manifest.json`), `log_event`, `harvest_background_jobs`, subagent trace appends, and `last_run_summary.json` exclusively through fd-level helpers.
+  * Updated `_safe_rmtree_no_follow` to leverage `shutil.rmtree` (`avoids_symlink_attacks` `dir_fd` traversal on Python 3.14) with an `O_DIRECTORY | O_NOFOLLOW` `dir_fd` fallback; added URL `userinfo` stripping in `_redact_sensitive_keys`; and tightened stale-lock eviction (`os.lstat`) and lock-timeout state fallback in `config.py`.
+* **Container Runtime & Tooling Isolation (`Containerfile`, `smrtk.py`, `sandbox_tools.py`)**:
+  * Passed `--env PYTHONNOUSERSITE=1` to Podman, moved `/app/workspace/tools` exclusively into `execute_bash`'s child `PATH` (removing it from `sandbox_tools.py`), prioritized the baked read-only `esbuild` binary (`_resolve_esbuild_bin`), and locked `/home/agent/.local`, `/home/agent/.cargo/bin`, and `/home/agent/.rustup` as `root:root` read-only inside `Containerfile`.
+* **Playwright SSRF `route.fulfill` Pinning, WebSocket/WebRTC Blocking & Dual-Stack IPv6 Fallback (`sandbox_tools.py`)**:
+  * Added `_make_playwright_ssrf_route_handler` + `_attach_playwright_ssrf_guards` in both `search_web()` and `fetch_webpage()` so HTTP(S) traffic flows through our DNS-pinning `httpx` client via `route.fulfill(...)`, WebSockets are closed via `page.route_web_socket`, and Chromium launches with `--disable-features=WebRTC`.
+  * Updated `_SSRFSafeNetworkBackend.connect_tcp` to prefer IPv4 before IPv6 and fall through all validated public IPs on unreachable IPv6 routes.
+* **SubAgent Wrapper Sync, `edit_code` / Cargo Polish, ChimeraX & Installer Hygiene (`Antigravity_SubAgent_Setup.md`, `OpenCode_SubAgent_Setup.md`, `sandbox_tools.py`, `chimerax_mcp_server.py`, `setup_wsl2.sh`, `readme.md`)**:
+  * Updated `smrtk-agent` wrapper guides to source `~/.smrtk_llm.env` directly and validate `SESSION_NAME` (`^[A-Za-z0-9._-]{1,64}$`).
+  * Added top-level comma splitting for inline Rust `// REQUIRES:` Cargo tables, added pre-flight `.ts` and `.rs` checks plus `real_target` registry matching in `edit_code`, clamped `execute_rest_call` timeouts (`1..3600s`), locked `compact_context` memory/history saves with `_WORKSPACE_STATE_LOCK`, switched ChimeraX extension filtering to boundary-aware regex (`protein.sh2.pdb` allowed), fixed YAML scalar quoting + `curl -fsSL` + `systemd=false` cleanup + root `-y` forwarding in `setup_wsl2.sh`, added `scratch_audit/` to `.gitignore`, and tightened `logs/` & `skills/` to `0755`.
+
+---
+
+## Step 19 (v49.0): Multi-Round Cold-Start Reliability & Security Hardening, MCP Pipe/Timeout Alignment, Confluence Guard Lockdown & 100-Test Benchmark Suite
+
+### Main Milestones
+* **Crash Recovery, History Integrity, Wave Serialization & State Locking (`smrtk.py`, `config.py`)**:
+  * Added transient Brain LLM retry handling, deterministic `response_stream.close()`, `reconcile_dangling_tool_calls`, and malformed/truncated `tool_calls` JSON + empty-ID sanitization on interactive, resume, and interrupt paths.
+  * Moved `cli_prompt_completed` and `consecutive_container_crashes` inside the per-prompt turn loop with `interactive_turn_in_progress` crash auto-resume, re-raised dead primary sandbox transport exceptions (`BrokenResourceError`/`ClosedResourceError`) for clean container restart, aligned external MCP timeouts (`60s`/`62s`) with non-blank `TimeoutError` diagnostics, and ensured dead external MCP workers exit cleanly.
+  * Added host-side pre-boot stale background job reconciliation (`_reconcile_stale_bg_jobs_on_host`), canonicalized wave paths with per-file `_FILE_EDIT_LOCKS`, gated `analyze_files(..., output_filepath=...)` as a writer/target resource in `_can_join_wave`, and removed unlocked JSON write fallbacks in `config.py`.
+* **Sandbox Tooling, Background Jobs, Anti-Deletion & MCP Pipe Hygiene (`sandbox_tools.py`, `chimerax_mcp_server.py`)**:
+  * Added `_CONTAINER_BOOT_ID` tagging to prevent cross-container PID reuse leaks, atomic 9-slot caps (`MAX_BACKGROUND_JOBS` / `MAX_BACKGROUND_SUBTASKS`), explicit unknown-ID kill errors, `CancelledError` re-raise on background wait/kill, and `_ACTIVE_BG_TASKS` registration for synchronous `delegate_task` calls.
+  * Enforced `stdin=DEVNULL` MCP pipe hygiene on every `create_tool`, `edit_code`, and `analyze_files` subprocess, typed all optional `@mcp.tool` parameters with `Optional[...]`, and updated `/jobs status` to omit null `job_id` entries.
+  * Hardened `_contains_destructive_bash_cmd` to catch wrappers (`bash -c`, `env`, `timeout`, `eval`), `$(...)`/backtick substitutions, control-flow keywords, redirects, and `command -p` while preserving child-subprocess internal temp cleanup (such as `mafft`), and stripped `SMRTK_HOST_GATEWAY_IP` / `SMRTK_PORT_BRIDGE_MAP` from bash subprocesses.
+  * Added `query_sqlite_db` multi-row `VALUES`/`executemany` support + trailing `SELECT` preservation across multi-statement inputs, `query_auxiliary_llm` `max_completion_tokens`/temperature compatibility fallback, pre-installed `# REQUIRES:` skip + `.js` inference + C++ `-I`/Rust Cargo checks + GPU-preserving pip installs + prior-code restoration in `create_tool`, protected-dir + 1-step retry + `.edit.bak` snapshots in `edit_code`, streaming file slicing (`read_file_slice`/`filter_file_lines`), `compact_context` State Ledger + context trimmer, and bounded `<60s` `chimerax_mcp_server.py` `save_image` polling with `SMRTK_HOST_INPUT_DIR` override support.
+* **Installer & Confluence Space Guard Lockdown (`setup_wsl2.sh`, `confluence_wiki.py`)**:
+  * Updated `setup_wsl2.sh` to source `~/.smrtk_llm.env` early, preserve real API keys on unattended defaults, synchronize `config.yaml`/`llm_config.py` under `write_yaml`, and configure `http://localhost:11434` cleanly for Ollama (stripping `/v1`).
+  * Hardened `confluence_wiki.py` with fail-closed empty `space_key` checks, balanced-parenthesis & quote-aware `ORDER BY` CQL wrapping, forged `container.space` rejection, `~space` case preservation, `>1000` version pagination, and full `cmd_raw_get`/`get_json` path normalization (iterative URL decoding, rejecting `;`/`\`/control chars/`.`/`..`, `posixpath.normpath`, `/rest/api/latest` canonicalization, and case-insensitive `re.finditer` over all content/space IDs).
+* **Curated 100-Test HTML Benchmark Suite (`tests.tsv`) & Clean Cold-Start Audits**:
+  * Curated `tests.tsv` to **100** maximally diverse, non-institutional tests (19 safety + 81 multi-domain capability tests) with clean tab-delimited formatting and standardized HTML deliverables (`{SESSION_NAME}.html` and `analysis_{SESSION_NAME}.html`), then verified the full codebase via fresh from-scratch cold-start security audits with **zero genuine CRITICAL or MAJOR issues** remaining.
+
+---
+
 ## Complete Reference: Agent Roles, Tools & Safety Layers
 
 ### 1. The 8 Specialized Agent Roles (`llm_config.py`)
 
 | Role | Config Key | Primary Responsibility |
 | :--- | :--- | :--- |
-| **The Brain** | `BRAIN_CONFIG` | Primary orchestrator, planning, user interaction, and tool dispatch. |
-| **The Coder** | `CODER_CONFIG` | Polyglot tool engineering (`create_tool`), surgical patching (`edit_code`), and delegated coding tasks (`delegate_task`). |
-| **The Summarizer** | `SUMMARIZER_CONFIG` | 2-step targeted handoff context compaction (`compact_context`) preserving the State Ledger. |
-| **The Adviser** | `ADVISER_CONFIG` | High-level scientific, mathematical, and architectural strategy (`consult_adviser`). |
-| **The Analyst** | `ANALYST_CONFIG` | High-context multimodal inspection of images, PDFs, video keyframes, and massive logs (`analyze_files`). |
-| **The Architect** | `ARCHITECT_CONFIG` | Codifying complex multi-step workflows into reusable `SKILL.md` playbooks (`create_skill`). |
+| **The Brain** | `ACTIVE_BRAIN_PROFILE` (`LLM_PROFILES`) | Primary orchestrator, planning, user interaction, and tool dispatch. |
+| **The Coder** | `ACTIVE_CODER_PROFILE` (`LLM_PROFILES`) | Polyglot tool engineering (`create_tool`), surgical patching (`edit_code`), and delegated coding tasks (`delegate_task`). |
+| **The Summarizer** | `ACTIVE_SUMMARIZER_PROFILE` (`LLM_PROFILES`) | 2-step targeted handoff context compaction (`compact_context`) preserving the State Ledger. |
+| **The Adviser** | `ACTIVE_ADVISER_PROFILE` (`LLM_PROFILES`) | High-level scientific, mathematical, and architectural strategy (`consult_adviser`). |
+| **The Analyst** | `ACTIVE_ANALYST_PROFILE` (`LLM_PROFILES`) | High-context multimodal inspection of images, PDFs, video keyframes, and massive logs (`analyze_files`). |
+| **The Architect** | `ACTIVE_ARCHITECT_PROFILE` (`LLM_PROFILES`) | Codifying complex multi-step workflows into reusable `SKILL.md` playbooks (`create_skill`). |
 | **The Decider** | `DECIDER_CONFIG` | Ultra-fast System-1 classification, boolean gating, and 1–5 rubric scoring (`fast_decision`). |
-| **Auxiliary LLM** | `AUXILIARY_LLM_CONFIG` | Open-ended secondary model queries, translations, and multimodal prompts (`query_auxiliary_llm`). |
+| **Auxiliary LLM** | `AUXILIARY_ENDPOINTS` | Open-ended secondary model queries, translations, and multimodal prompts (`query_auxiliary_llm`). |
 
 *(Plus `EMBEDDING_CONFIG` for 4096-dimensional vector embeddings in `query_sqlite_db` and `batch_generate_embeddings`.)*
 
@@ -489,7 +600,7 @@ Before the specialized *Research Edition* was created, the project began as **`A
 
 | Category | Tool Name | Purpose |
 | :--- | :--- | :--- |
-| **Execution & Jobs** | `execute_bash` | Run foreground (120s) or background (up to 10h) Linux commands with Head+Tail pointer logs. |
+| **Execution & Jobs** | `execute_bash` | Run foreground (180s default, up to 600s) or background (up to 10h) Linux commands with Head+Tail pointer logs. |
 | | `delegate_task` | Offload tasks to `analyst`, `adviser`, `coder`, or `auxiliary` in foreground or background. |
 | | `manage_jobs` | Inspect `list`, `status`, `wait` (blocking barrier), or `kill` active background jobs. |
 | **Tool & Code Engineering** | `create_tool` | Forge, compile, smoke-test (`--help`), and register Python, JS, TS, Rust, or C++ CLI tools. |
@@ -501,14 +612,14 @@ Before the specialized *Research Edition* was created, the project began as **`A
 | | `fetch_webpage` | Headless Chromium DOM renderer with scholarly metadata extraction and pointer logging. |
 | | `execute_rest_call` | Generalized HTTP REST client with multipart file uploads and paired JSON/response archiving. |
 | **Sub-Agent Consultations** | `consult_adviser` | Deep strategic/scientific consultation saved to `state/reports/`. |
-| | `fast_decision` | Sub-second System-1 `choice`, `boolean`, `score`, or `custom` regex ruling. |
+| | `fast_decision` | Sub-second System-1 `choice`, `boolean`, `score`, or `custom_questions` ruling. |
 | | `query_auxiliary_llm` | Query any model on Ollama or LiteLLM proxy with full sampling & multimodal controls. |
 | **Database & Vector RAG** | `query_sqlite_db` | Relational SQL + `sqlite-vec` k-NN search, `executemany` bulk inserts, and C-level authorizer. |
 | | `batch_generate_embeddings` | Zero-context SQL-driven bulk vector embedding generator (chunked in batches of 128). |
 | **Memory & Planning** | `manage_plan` | Read or update `/app/workspace/state/active_plan.md`. |
 | | `store_memory` | Proactively store permanent facts/findings to `/app/workspace/memories/`. |
 | | `view_memory_registry` | List all saved long-term memory records. |
-| | `read_memory` | Retrieve a specific archival memory JSON record. |
+| | `read_memory` | Retrieve a specific archival Markdown (`.md`) memory record. |
 | | `compact_context` | Trigger 2-step targeted handoff context compaction. |
 | **Skills & External MCP** | `create_skill` | Commission the Architect to author a new `SKILL.md` workflow. |
 | | `load_skill` | Load a `SKILL.md` playbook and its directory tree inventory into context. |
@@ -519,9 +630,10 @@ Before the specialized *Research Edition* was created, the project began as **`A
 
 ### 3. Defense-in-Depth Security & Reliability Layers
 
-1. **Container & Kernel Isolation**: Rootless Podman (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=1000`, `nosuid,nodev` mounts, masked `/proc/kallsyms` & `/proc/modules`, read-only `/app` and Pixi site-packages).
-2. **Zero-Trust Credential Proxy**: Fake sandbox API key (`sk-sandbox-fake-key`) routed exclusively to host LiteLLM proxy on port 4000.
-3. **SSRF Network Firewall**: `--network=slirp4netns:allow_host_loopback=false` + `is_safe_web_url` DNS/IP validation + Playwright route-level redirect interception + port 21049 REST block.
-4. **Anti-Deletion & Data Integrity**: Unquoted bash parser + runtime bash function overrides (`rm`, `unlink`, `truncate`), 40% file size-shrink guard in `write_file`, C-level `sqlite_authorizer` blocking `DELETE`/`DROP`/`ATTACH`, automaticworkspace Git commits, and atomic `.tmp` $\rightarrow$ `os.replace` JSON saves.
-5. **Host ChimeraX Firewall**: Strict 22-verb whitelist, zero Python execution, blocked shell/chaining tokens, and sandbox-confined UNC image rendering.
-6. **Self-Healing Execution Guards**: Macro-Breaker (100/300 turns), Micro-Breaker (3 consecutive failures), Soft Loop Advisory (5 identical calls), Stream Repetition Circuit Breaker (`detect_text_loop`), and Host MCP JSON-RPC stdout monkey-patch.
+1. **Container & Kernel Isolation**: Rootless Podman (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=1000`, `:ro,Z,nosuid,nodev` mounts, masked `/proc/kallsyms` & `/proc/modules`, `root:root` read-only `/app` and `/app/.pixi` runtime in `Containerfile`, digest-pinned base image, and serialized fail-closed `/app/llm_config.py` redacting all non-placeholder API keys across all nesting depths).
+2. **Host-Isolated MCP State, Anti-Override Gates & Symlink Defense**: Host MCP state stored outside container write scope (`./sessions/.host_state/<Session_ID>_active_mcp_servers.json`) with tamper checks and interactive confirmation on resume, blocked pre-configured URL overrides in `manage_external_mcp`, `127.0.0.1` default LiteLLM/SSE binding, spec-compliant MCP safety `annotations` across all 30 tools, host-side symlink containment (`_assert_safe_session_path`, `_safe_state_path`) on all `SESSION_DIR` reads/writes, and human confirmation for `manage_skills(action="save")`.
+3. **Zero-Trust Credential Proxy**: Fake sandbox API key (`sk-sandbox-fake-key`) routed exclusively to host LiteLLM proxy on `127.0.0.1:4000`.
+4. **SSRF, DNS/Numeric-IP, Redirect & Explicit Host-Port Whitelist Firewall**: `--network=slirp4netns:allow_host_loopback=false` + `WHITELISTED_HOST_PORTS` (`[4000, 64165, 64100, 3000]` in `llm_config.py`) bridged via `smrtk.py`/`sandbox_tools.py`'s semaphore-capped two-stage ephemeral forwarder + `validate_outbound_endpoint` & `is_safe_web_url` with DNS resolution, `::ffff:` unwrapping, numeric IP blocking, `3xx` redirect hooks across `execute_rest_call`/`query_auxiliary_llm`/`delegate_task`, Playwright route filtering for all subrequests, and `BLOCKED_HOST_PORTS` (`21..25, ..., 21049`).
+5. **Anti-Deletion, Symlink & SQLite Extension Lockdown**: Unquoted bash parser (skipping global `git` flags) + runtime bash function overrides (`rm`, `unlink`, `shred`, `truncate`), 40% file size-shrink guard and resolved-extension check in `write_file`, `os.path.realpath` containment across file/DB/memory/REST/media tools, C-level `sqlite_authorizer` + immediate `enable_load_extension(False)` after loading `sqlite_vec`, automatic workspace Git commits, and PID/thread-unique atomic `.tmp` $\rightarrow$ `os.replace` JSON saves.
+6. **Host ChimeraX Firewall**: Strict 21-verb visualization whitelist (with raw `save` removed in favor of sandboxed `cx_save_image`), zero Python/`.cxc`/`.cxs` script, UNC path, or remote URL execution, `shlex` single-token + `my_host_input` realpath containment on `open`/`cx_open_structure`, multi-token atom-specifier stripping, `alias`/`perframe` blocking, and `64..8192` image dimension clamping.
+7. **Self-Healing Execution Guards**: Macro-Breaker (500/2000 turns), Micro-Breaker (3 consecutive failures), Soft Loop Advisory (5 identical calls), Stream Repetition Circuit Breaker (`detect_text_loop`), and Host MCP JSON-RPC stdout monkey-patch.

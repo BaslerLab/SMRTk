@@ -219,41 +219,93 @@ def compute_sheet_series_stats(file_label, sheet_name, grid):
             })
 
     # 1b. Paired differences between adjacent numeric columns of matching rows (e.g. Post - Pre or After - Before)
+    # Cap to sheets with 2..6 numeric columns so wide time-series matrices do not cause combinatorial bloat
     sorted_cols = sorted(col_row_vals.keys())
-    for idx_c in range(len(sorted_cols) - 1):
-        c1, c2 = sorted_cols[idx_c], sorted_cols[idx_c + 1]
-        if c2 - c1 > 2:
-            continue
-        shared_r = sorted(set(col_row_vals[c1].keys()) & set(col_row_vals[c2].keys()))
-        if len(shared_r) >= 3:
-            diffs_2_1 = [col_row_vals[c2][r] - col_row_vals[c1][r] for r in shared_r]
-            if any(abs(d) > 1e-9 for d in diffs_2_1) and len(set(round(d, 6) for d in diffs_2_1)) >= 2:
-                let1, lbl1 = col_labels[c1]
-                let2, lbl2 = col_labels[c2]
-                for d_vec, d_axis, d_lbl in (
-                    (diffs_2_1, f"Paired({let2}-{let1})", f"{lbl2} minus {lbl1}"),
-                    ([-d for d in diffs_2_1], f"Paired({let1}-{let2})", f"{lbl1} minus {lbl2}"),
-                ):
-                    m_d = statistics.mean(d_vec)
-                    if m_d > 0:
-                        sd_d = statistics.stdev(d_vec)
-                        sem_d = sd_d / math.sqrt(len(d_vec))
-                        series_list.append({
-                            "file": file_label,
-                            "sheet": sheet_name,
-                            "axis": d_axis,
-                            "label": d_lbl[:55],
-                            "n": len(d_vec),
-                            "mean": m_d,
-                            "sd": sd_d,
-                            "sem": sem_d,
-                            "median": statistics.median(d_vec),
-                            "min": min(d_vec),
-                            "max": max(d_vec),
-                            "is_paired_diff": True,
-                        })
+    if 2 <= len(sorted_cols) <= 6:
+        for idx_c in range(len(sorted_cols) - 1):
+            c1, c2 = sorted_cols[idx_c], sorted_cols[idx_c + 1]
+            if c2 - c1 > 2:
+                continue
+            let1, lbl1 = col_labels[c1]
+            let2, lbl2 = col_labels[c2]
+            if re.match(r"^(?:t|time|sec|min|hr|hour|day|step|frame)\b", lbl1.lower()):
+                continue
+            shared_r = sorted(set(col_row_vals[c1].keys()) & set(col_row_vals[c2].keys()))
+            if len(shared_r) >= 3:
+                diffs_2_1 = [col_row_vals[c2][r] - col_row_vals[c1][r] for r in shared_r]
+                if any(abs(d) > 1e-9 for d in diffs_2_1) and len(set(round(d, 6) for d in diffs_2_1)) >= 2:
+                    for d_vec, d_axis, d_lbl in (
+                        (diffs_2_1, f"Paired({let2}-{let1})", f"{lbl2} minus {lbl1}"),
+                        ([-d for d in diffs_2_1], f"Paired({let1}-{let2})", f"{lbl1} minus {lbl2}"),
+                    ):
+                        m_d = statistics.mean(d_vec)
+                        if m_d > 0:
+                            sd_d = statistics.stdev(d_vec)
+                            sem_d = sd_d / math.sqrt(len(d_vec))
+                            series_list.append({
+                                "file": file_label,
+                                "sheet": sheet_name,
+                                "axis": d_axis,
+                                "label": d_lbl[:55],
+                                "n": len(d_vec),
+                                "mean": m_d,
+                                "sd": sd_d,
+                                "sem": sem_d,
+                                "median": statistics.median(d_vec),
+                                "min": min(d_vec),
+                                "max": max(d_vec),
+                                "is_paired_diff": True,
+                            })
 
-    # 2. Row-wise numeric series (for horizontally oriented source tables)
+    # 2a. Row-wise replicate series across 2D time-series / dose-response matrices
+    # (where Col A is a strictly monotonic time/dose/index column and Cols B..k are replicate measurements)
+    col0_r_vals = []
+    for r_i in range(n_rows):
+        c0 = grid[r_i][0] if len(grid[r_i]) > 0 else ""
+        fv0 = _try_float(c0)
+        if fv0 is not None:
+            col0_r_vals.append((r_i, c0.strip(), fv0))
+    is_col0_monotonic_axis = (
+        len(col0_r_vals) >= 4
+        and len(col0_r_vals) <= 80
+        and all(col0_r_vals[k + 1][2] > col0_r_vals[k][2] for k in range(len(col0_r_vals) - 1))
+        and n_cols >= 4
+    )
+    if is_col0_monotonic_axis:
+        col0_hdr = ""
+        for r_i in range(col0_r_vals[0][0]):
+            if len(grid[r_i]) > 0 and grid[r_i][0].strip():
+                col0_hdr = re.sub(r"\s+", " ", grid[r_i][0].strip())[:20]
+                break
+        axis_prefix = col0_hdr if col0_hdr else "t"
+        for r_i, raw_x, x_num in col0_r_vals:
+            rep_nums = []
+            for c_i in range(1, len(grid[r_i])):
+                fv = _try_float(grid[r_i][c_i])
+                if fv is not None:
+                    rep_nums.append(fv)
+            if len(rep_nums) >= 3 and len(set(round(v, 6) for v in rep_nums)) >= 2:
+                mean_v = statistics.mean(rep_nums)
+                sd_v = statistics.stdev(rep_nums)
+                sem_v = sd_v / math.sqrt(len(rep_nums))
+                med_v = statistics.median(rep_nums)
+                series_list.append({
+                    "file": file_label,
+                    "sheet": sheet_name,
+                    "axis": f"Row {r_i + 1}",
+                    "label": f"{axis_prefix}={raw_x}",
+                    "n": len(rep_nums),
+                    "mean": mean_v,
+                    "sd": sd_v,
+                    "sem": sem_v,
+                    "median": med_v,
+                    "min": min(rep_nums),
+                    "max": max(rep_nums),
+                    "is_paired_diff": False,
+                    "row_x_val": x_num,
+                })
+
+    # 2b. Row-wise numeric series (for horizontally oriented source tables with text labels in Col A)
     if len([s for s in series_list if not s.get("is_paired_diff")]) < 2 and n_cols >= 4:
         for r_i, row in enumerate(grid):
             row_label = ""
@@ -319,10 +371,149 @@ def audit_sheet_placeholders_and_errors(file_label, sheet_name, grid):
                 asterisk_cells.append(f"{coord}={cell.strip()!r}")
     if asterisk_cells:
         findings.append(
-            f"  [Note] [{file_label} :: {sheet_name}] {len(asterisk_cells)} asterisk-annotated numeric cell(s) "
-            f"(e.g. {', '.join(asterisk_cells[:5])}{'...' if len(asterisk_cells) > 5 else ''}; excluded from numeric column stats unless parsed)"
+            f"  !! [NON-NUMERIC DATA CELLS] [{file_label} :: {sheet_name}] {len(asterisk_cells)} asterisk-annotated numeric cell(s) "
+            f"(e.g. {', '.join(asterisk_cells[:5])}{'...' if len(asterisk_cells) > 5 else ''}; stored as text strings and excluded from numeric column formulas/stats!)"
         )
     return findings
+
+
+def summarize_sheet_labels_and_replicates(file_label, sheet_name, grid):
+    """Extract row-header label summary, replicate-column count per condition, and named category row values."""
+    info_lines = []
+    findings = []
+    cat_items = []
+    if not grid or len(grid) < 3:
+        return info_lines, findings, cat_items
+
+    n_rows = len(grid)
+    n_cols = max((len(r) for r in grid), default=0)
+    if n_cols == 0:
+        return info_lines, findings, cat_items
+
+    # 1. Detect string row-header label column (prefer header 'name'/'label'/'legend_name'/'category' or first predominantly string col)
+    hdr_row = grid[0] if grid else []
+    label_col = 0
+    best_score = -1
+    for c_cand in range(min(n_cols, 8)):
+        str_cnt = sum(
+            1 for r_i in range(1, n_rows)
+            if c_cand < len(grid[r_i]) and grid[r_i][c_cand].strip() and _try_float(grid[r_i][c_cand]) is None
+        )
+        if str_cnt >= 3:
+            h_c = (hdr_row[c_cand].strip().lower() if c_cand < len(hdr_row) else "")
+            bonus = 10000 if h_c in ("legend_name", "name", "label", "gene_name", "symbol", "category", "group", "strain") else (5000 if c_cand in (0, 1) else 0)
+            score = bonus + str_cnt
+            if score > best_score:
+                best_score = score
+                label_col = c_cand
+
+    row_labels = []
+    row_label_by_idx = {}
+    for r_i in range(1, n_rows):
+        if label_col < len(grid[r_i]):
+            cell = re.sub(r"\s+", " ", grid[r_i][label_col]).strip()
+            if cell and _try_float(cell) is None and not EXCEL_ERR_PAT.match(cell):
+                row_labels.append(cell[:55])
+                row_label_by_idx[r_i] = cell[:55]
+
+    if len(row_labels) >= 3:
+        uniq_preview = []
+        for rl in row_labels:
+            if rl not in uniq_preview:
+                uniq_preview.append(rl)
+        col_let = _idx_to_col_letters(label_col)
+        info_lines.append(
+            f"    [Row Header Labels in Col {col_let} ({len(row_labels)} row(s), {len(uniq_preview)} unique)]: "
+            f"{', '.join(uniq_preview[:20])}{' ...' if len(uniq_preview) > 20 else ''}"
+        )
+
+    # 2. Group numeric columns by condition prefix (detecting missing replicate columns in a condition group)
+    hdr_row = grid[0] if grid else []
+    rep_pat = re.compile(
+        r"^(?P<cond>.+?)(?:[\s_.-]*(?:rep(?:licate)?|biol(?:ogical)?|tech(?:nical)?|sample|run|exp|r|n|#)\s*\d+|[\s_.-]+\d+|\(\d+\))$",
+        re.I,
+    )
+    cond_groups = {}
+    cond_order = []
+    for c_i in range(n_cols):
+        h_cell = re.sub(r"\s+", " ", hdr_row[c_i]).strip() if c_i < len(hdr_row) else ""
+        if not h_cell:
+            continue
+        # Count numeric data cells in this column
+        n_num = sum(1 for r_i in range(1, n_rows) if c_i < len(grid[r_i]) and _try_float(grid[r_i][c_i]) is not None)
+        if n_num == 0:
+            continue
+        m_rp = rep_pat.match(h_cell)
+        if m_rp:
+            cond = m_rp.group("cond").strip(" _-.:/()")
+            if len(cond) >= 2 and not _try_float(cond):
+                if cond not in cond_groups:
+                    cond_groups[cond] = []
+                    cond_order.append(cond)
+                cond_groups[cond].append((c_i, h_cell, n_num))
+
+    if len(cond_groups) >= 2 and any(len(v) >= 2 for v in cond_groups.values()):
+        from collections import Counter
+        rep_counts = [len(v) for v in cond_groups.values()]
+        mode_reps, mode_freq = Counter(rep_counts).most_common(1)[0]
+        grp_summary = ", ".join(f"{c}: {len(cond_groups[c])} col(s)" for c in cond_order[:12])
+        info_lines.append(f"    [Replicate Column Count per Condition]: {grp_summary}")
+        if mode_reps >= 3 and mode_freq >= 2:
+            for c in cond_order:
+                if 1 <= len(cond_groups[c]) < mode_reps:
+                    findings.append(
+                        f"  !! [MISSING REPLICATE COLUMN] [{file_label} :: {sheet_name}] Condition '{c}' has only "
+                        f"{len(cond_groups[c])} non-empty replicate column(s) ({[x[1] for x in cond_groups[c]]}), "
+                        f"whereas sibling condition(s) on the same sheet have {mode_reps} replicates!"
+                    )
+
+    # 3. Extract Named Category Row Values (when rows have string labels and 1..4 numeric value/proportion columns)
+    num_cols = []
+    for c_i in range(n_cols):
+        if c_i == label_col:
+            continue
+        vals_in_col = [
+            (r_i, _try_float(grid[r_i][c_i]))
+            for r_i in range(1, n_rows)
+            if c_i < len(grid[r_i]) and _try_float(grid[r_i][c_i]) is not None
+        ]
+        if len(vals_in_col) >= 3 and not _is_sequential_index([v for _, v in vals_in_col]):
+            h_lbl = re.sub(r"\s+", " ", hdr_row[c_i]).strip()[:35] if c_i < len(hdr_row) and hdr_row[c_i].strip() else f"Col {_idx_to_col_letters(c_i)}"
+            num_cols.append((c_i, h_lbl))
+
+    if row_label_by_idx and 1 <= len(num_cols) <= 4:
+        for c_i, h_lbl in num_cols:
+            col_entries = []
+            for r_i, r_lbl in row_label_by_idx.items():
+                if c_i < len(grid[r_i]):
+                    fv = _try_float(grid[r_i][c_i])
+                    if fv is not None:
+                        col_entries.append((r_lbl, fv))
+                        cat_items.append({
+                            "file": file_label,
+                            "sheet": sheet_name,
+                            "col_label": h_lbl,
+                            "row_label": r_lbl,
+                            "val": fv,
+                        })
+            non_zero = [(rl, fv) for rl, fv in col_entries if abs(fv) > 1e-9]
+            if len(non_zero) >= 2:
+                # Check if values look like proportions (0 < v <= 1)
+                is_prop = all(0.0 <= fv <= 1.0 for _, fv in non_zero) and any(0.0 < fv < 1.0 for _, fv in non_zero)
+                non_zero_sorted = sorted(non_zero, key=lambda x: abs(x[1]), reverse=True)
+                fmt_items = []
+                for rl, fv in non_zero_sorted[:20]:
+                    if is_prop:
+                        fmt_items.append(f"{rl}={fv:.4g} ({fv * 100.0:.1f}%)")
+                    else:
+                        fmt_items.append(f"{rl}={fv:.4g}")
+                info_lines.append(
+                    f"    [Named Category Rows ({h_lbl}, {len(non_zero)} non-zero / {len(col_entries)} total)]: "
+                    f"{', '.join(fmt_items)}{' ...' if len(non_zero_sorted) > 20 else ''}"
+                )
+
+    return info_lines, findings, cat_items
+
 
 
 def _series_matches_fig_hint(sr, fig_refs):
@@ -343,18 +534,18 @@ def _series_matches_fig_hint(sr, fig_refs):
         for cand_f, cand_sh in ((fnum, sh_low), (fnum_norm, sh_norm)):
             if p1 and p2 and p1 <= p2:
                 for c in range(ord(p1), ord(p2) + 1):
-                    if re.search(rf"\b{re.escape(cand_f)}{chr(c)}\b", cand_sh):
+                    if re.search(rf"(?<![a-z0-9]){re.escape(cand_f)}{chr(c)}(?![a-z0-9])", cand_sh):
                         return True
-            if p1 and re.search(rf"\b{re.escape(cand_f)}{re.escape(p1)}\b", cand_sh):
+            if p1 and re.search(rf"(?<![a-z0-9]){re.escape(cand_f)}{re.escape(p1)}(?![a-z0-9])", cand_sh):
                 return True
-            if re.search(rf"\b(?:fig(?:ure)?\.?\s*)?{re.escape(cand_f)}[a-z]?\b", cand_sh):
+            if re.search(rf"(?<![a-z0-9])(?:fig(?:ure)?\.?[\s_-]*)?{re.escape(cand_f)}[a-z]?(?![a-z0-9])", cand_sh):
                 return True
     return False
 
 
-def cross_check_manuscript_claims(ms_txt_path, all_series):
-    """Compare 'X ± Y' (mean ± SD/SEM) claims in manuscript text against computed .xlsx series."""
-    if not ms_txt_path or not os.path.isfile(ms_txt_path) or not all_series:
+def cross_check_manuscript_claims(ms_txt_path, all_series, all_cat_items=None):
+    """Compare 'X ± Y' (mean ± SD/SEM) and named category percentages in manuscript text against computed .xlsx/.csv data."""
+    if not ms_txt_path or not os.path.isfile(ms_txt_path) or (not all_series and not all_cat_items):
         return
     print("\n== 4. MANUSCRIPT 'MEAN ± SD/SEM' vs. EXCEL SOURCE-DATA CROSS-CHECK ==")
     lines = open(ms_txt_path, encoding="utf-8").read().splitlines()
@@ -461,6 +652,22 @@ def cross_check_manuscript_claims(ms_txt_path, all_series):
                         f"[{sr['file']} :: {sr['sheet']} :: {sr['axis']} '{sr['label']}'] "
                         f"(mean={sr['mean']:.4g}, {sk}={sr[sk.lower()]:.4g}, n={sr['n']})"
                     )
+                    # Check if matched series is a specific timepoint row > 0 while sentence context claims 'before' / 't = 0' / 'initial'
+                    if sr.get("row_x_val") is not None and sr["row_x_val"] > 0:
+                        pre_win = clean[max(0, m_pm.start() - 65):min(len(clean), m_pm.end() + 45)]
+                        if re.search(r"\b(?:before|prior\s+to|initial(?:ly)?|baseline|at\s+t\s*=\s*0)\b", pre_win, re.I) and not re.search(r"\b(?:after|following|post)\b", pre_win[:40], re.I):
+                            zero_rows = [
+                                zr for zr in all_series
+                                if zr["file"] == sr["file"] and zr["sheet"] == sr["sheet"] and zr.get("row_x_val") == 0
+                            ]
+                            if zero_rows:
+                                zr = zero_rows[0]
+                                discrepancy_cnt += 1
+                                print(
+                                    f"  !! [TIMEPOINT / ROW MISMATCH CANDIDATE] {ptag}{fig_hint}: Text context ('{pre_win.strip()}') "
+                                    f"describes baseline/t=0, but '{m_str} ± {s_str}' matches {sr['axis']} ({sr['label']}) instead of "
+                                    f"{zr['axis']} ({zr['label']}: mean={zr['mean']:.4g}, SD={zr['sd']:.4g}, SEM={zr['sem']:.4g}, n={zr['n']})!"
+                                )
             elif near_misses:
                 near_sorted = sorted(fig_near if fig_near else near_misses, key=lambda x: (x[0], x[1]))
                 _, _, sr, sk = near_sorted[0]
@@ -496,6 +703,121 @@ def cross_check_manuscript_claims(ms_txt_path, all_series):
                         f"and '{s_str}' matches the MEAN of adjacent [{sr2['sheet']} :: {sr2['axis']} '{sr2['label']}'] (mean={sr2['mean']:.4g}, SD={sr2['sd']:.4g})!"
                     )
                     print(f"     Context: ...{snippet}...")
+
+    # Also cross-check named category percentages (e.g. 'GeneX (85.0%)' vs CSV row 'GeneX = 0.766 (76.6%)')
+    if all_cat_items:
+        _GENERIC_TAIL_WORDS = {
+            "protein", "proteins", "domain", "family", "subunit", "system", "factor", "complex",
+            "homolog", "unknown", "assigned", "conserved", "putative", "hypothetical", "type", "group",
+        }
+        cat_by_lbl = {}
+        for ci in all_cat_items:
+            rl = ci["row_label"].strip()
+            if len(rl) >= 3 and re.match(r"^[A-Za-z][A-Za-z0-9_-]{2,24}$", rl) and rl.upper() not in ("NO_LEGEND_NAME", "NONE", "NULL", "TOTAL", "OTHER"):
+                cat_by_lbl.setdefault(rl.lower(), []).append(ci)
+            elif " " in rl:
+                last_tok = rl.split()[-1].strip("(),.;:")
+                if (
+                    len(last_tok) >= 3
+                    and re.match(r"^[A-Z][A-Za-z0-9_-]{2,15}$", last_tok)
+                    and last_tok.lower() not in _GENERIC_TAIL_WORDS
+                ):
+                    cat_by_lbl.setdefault(last_tok.lower(), []).append(ci)
+        pct_pat = re.compile(r"\b(\d+(?:\.\d+)?)\s*%")
+        pct_col_words = ("frequency", "freq", "percent", "percentage", "pct", "proportion", "fraction", "share")
+        generic_sh_toks = {"csv", "tsv", "txt", "xlsx", "data", "gene", "freqs", "freq", "plot", "with", "without", "and", "not", "the", "for", "all", "merged", "manual", "label", "info", "sheet", "table", "fig", "figure", "supp", "supplementary"}
+        for line in lines:
+            if line.startswith("# MANUSCRIPT-AUDIT EXTRACT"):
+                continue
+            m_p = re.match(r"^\s*(\[[^\]]+\])\s*(.*)", line)
+            ptag = m_p.group(1) if m_p else "body"
+            clean = m_p.group(2) if m_p else line
+            fig_refs_ln = [f.group(0) for f in fig_ctx_pat.finditer(clean)]
+            for s_cl in re.split(r"(?<=[.!?])\s+", clean):
+                if "%" not in s_cl:
+                    continue
+                s_fig_refs = [f.group(0) for f in fig_ctx_pat.finditer(s_cl)] or fig_refs_ln
+                sent_hits = []
+                for rl_key, ci_list in cat_by_lbl.items():
+                    flags = re.I if len(rl_key) >= 4 else 0
+                    pat_str = rf"\b{re.escape(rl_key)}\b" if flags else rf"\b{re.escape(ci_list[0]['row_label'].strip().split()[-1])}\b"
+                    m_rl = re.search(pat_str, s_cl, flags)
+                    if not m_rl:
+                        continue
+                    near_pcts = []
+                    for m_pct in pct_pat.finditer(s_cl):
+                        dist = min(abs(m_pct.start() - m_rl.end()), abs(m_rl.start() - m_pct.end()))
+                        if dist <= 22:
+                            span_txt = s_cl[min(m_rl.end(), m_pct.end()):max(m_rl.start(), m_pct.start())]
+                            if ";" in span_txt and "(" not in s_cl[max(0, min(m_rl.start(), m_pct.start()) - 2):min(m_rl.start(), m_pct.start()) + 1]:
+                                continue
+                            if not any(
+                                other_k != rl_key and re.search(rf"\b{re.escape(other_k)}\b", span_txt, re.I if len(other_k) >= 4 else 0)
+                                for other_k in cat_by_lbl
+                            ):
+                                near_pcts.append((dist, float(m_pct.group(1)), m_pct.group(0)))
+                    if near_pcts:
+                        near_pcts.sort(key=lambda x: x[0])
+                        sent_hits.append((rl_key, m_rl.group(0), near_pcts[0][1], near_pcts[0][2], ci_list))
+                if not sent_hits:
+                    continue
+                anchored_sheets = set()
+                for rl_key, matched_txt, ms_pct, ms_pct_str, ci_list in sent_hits:
+                    for ci in ci_list:
+                        fv = ci["val"]
+                        is_pct_col = any(pw in ci["col_label"].lower() for pw in pct_col_words)
+                        if not is_pct_col and not (0.0 < fv <= 1.0):
+                            continue
+                        src_pct = fv if (is_pct_col and 1.0 < fv <= 100.0) else (fv * 100.0 if 0.0 < fv <= 1.0 else None)
+                        if src_pct is not None and abs(src_pct - ms_pct) <= 0.6:
+                            anchored_sheets.add((ci["file"], ci["sheet"]))
+                        sh_toks = [t for t in re.split(r"[^a-zA-Z0-9]+", ci["sheet"].lower()) if len(t) >= 3 and t not in generic_sh_toks]
+                        if any(re.search(rf"\b{re.escape(t)}\b", s_cl, re.I) for t in sh_toks):
+                            anchored_sheets.add((ci["file"], ci["sheet"]))
+                seen_ci_msg = set()
+                for rl_key, matched_txt, ms_pct, ms_pct_str, ci_list in sent_hits:
+                    pct_cis = [
+                        ci for ci in ci_list
+                        if any(pw in ci["col_label"].lower() for pw in pct_col_words) or (0.0 < ci["val"] <= 1.0)
+                    ]
+                    if anchored_sheets:
+                        cand_cis = [ci for ci in pct_cis if (ci["file"], ci["sheet"]) in anchored_sheets]
+                    elif s_fig_refs:
+                        cand_cis = [
+                            ci for ci in pct_cis
+                            if _series_matches_fig_hint({"sheet": ci["sheet"], "file": ci["file"]}, s_fig_refs)
+                        ]
+                        distinct_sh = {ci["sheet"] for ci in cand_cis}
+                        if len(distinct_sh) > 1:
+                            cand_cis = []
+                    else:
+                        distinct_sh = {ci["sheet"] for ci in pct_cis}
+                        cand_cis = pct_cis if len(distinct_sh) == 1 else []
+                    for ci in cand_cis:
+                        fv = ci["val"]
+                        is_pct_col = any(pw in ci["col_label"].lower() for pw in pct_col_words)
+                        src_pct = fv if (is_pct_col and 1.0 < fv <= 100.0) else (fv * 100.0 if 0.0 < fv <= 1.0 else None)
+                        if src_pct is None:
+                            continue
+                        diff_pct = abs(src_pct - ms_pct)
+                        base_sh = ci["sheet"].split("+")[0]
+                        msg_k = (ptag, rl_key, base_sh, round(src_pct, 2))
+                        if msg_k in seen_ci_msg:
+                            continue
+                        seen_ci_msg.add(msg_k)
+                        if diff_pct <= 0.6:
+                            verified_cnt += 1
+                            print(
+                                f"  [VERIFIED CATEGORY %] {ptag}: '{matched_txt} ({ms_pct_str})' matches "
+                                f"[{ci['file']} :: {base_sh} :: {ci['col_label']}] '{ci['row_label']}'={fv:.4g} ({src_pct:.1f}%)"
+                            )
+                        elif 1.5 <= diff_pct <= 35.0:
+                            discrepancy_cnt += 1
+                            print(
+                                f"  !! [CATEGORY PERCENTAGE vs SOURCE-DATA MISMATCH] {ptag}: Manuscript claims '{matched_txt}' is "
+                                f"'{ms_pct_str}' in \"{s_cl.strip()[:140]}\", whereas source data "
+                                f"[{ci['file']} :: {base_sh} :: {ci['col_label']}] has '{ci['row_label']}'={fv:.5g} ({src_pct:.1f}%)!"
+                            )
 
     if verified_cnt == 0 and discrepancy_cnt == 0:
         print("  No direct 'mean ± SD/SEM' matches or near-misses found against numeric columns.")
@@ -647,6 +969,7 @@ def main():
 
     all_findings = []
     all_series = []
+    all_cat_items = []
 
     if targets or csv_targets or zip_targets:
         print(f"== 1. EXCEL / CSV / ARCHIVE SOURCE-DATA INVENTORY ({len(targets)} .xlsx, {len(csv_targets)} .csv/.tsv, {len(zip_targets)} .zip) ==")
@@ -673,6 +996,12 @@ def main():
                         preview = " | ".join(re.sub(r"\s+", " ", c)[:42] for c in trimmed[:10])
                         print(f"    [R{r_i + 1}] {preview}")
 
+                info_lns, rep_fnds, cat_its = summarize_sheet_labels_and_replicates(f_lbl, sh_name, grid)
+                for iln in info_lns:
+                    print(iln)
+                all_findings.extend(rep_fnds)
+                all_cat_items.extend(cat_its)
+
                 if out_tsv_dir:
                     os.makedirs(out_tsv_dir, exist_ok=True)
                     safe_sh = re.sub(r"[^A-Za-z0-9._-]+", "_", sh_name)
@@ -693,6 +1022,11 @@ def main():
                 for r_i, row in enumerate(grid[:dump_rows]):
                     if any(row):
                         print(f"    [R{r_i + 1}] {' | '.join(c[:42] for c in row[:10])}")
+                info_lns, rep_fnds, cat_its = summarize_sheet_labels_and_replicates(c_lbl, "CSV", grid)
+                for iln in info_lns:
+                    print(iln)
+                all_findings.extend(rep_fnds)
+                all_cat_items.extend(cat_its)
                 all_findings.extend(audit_sheet_placeholders_and_errors(c_lbl, "CSV", grid))
                 all_series.extend(compute_sheet_series_stats(c_lbl, "CSV", grid))
             except Exception as e:
@@ -706,6 +1040,7 @@ def main():
                 with zipfile.ZipFile(zp, "r") as zf:
                     names = [n for n in sorted(zf.namelist()) if not n.startswith("__MACOSX") and not os.path.basename(n).startswith(".")]
                     print(f"\nZIP Archive: {z_lbl} ({len(names)} entry/entries)")
+                    zip_csv_grids = []
                     for nm in names[:40]:
                         print(f"  - {nm}")
                         m_tfn = typo_fn_pat.search(nm)
@@ -717,6 +1052,12 @@ def main():
                                 txt_z = zf.read(nm).decode("utf-8", errors="replace")
                                 grid = _parse_delimited_text_to_grid(txt_z)
                                 sh_lbl = os.path.basename(nm)
+                                zip_csv_grids.append((os.path.dirname(nm), sh_lbl, grid))
+                                info_lns, rep_fnds, cat_its = summarize_sheet_labels_and_replicates(z_lbl, sh_lbl, grid)
+                                for iln in info_lns:
+                                    print(f"  {iln}")
+                                all_findings.extend(rep_fnds)
+                                all_cat_items.extend(cat_its)
                                 all_findings.extend(audit_sheet_placeholders_and_errors(z_lbl, sh_lbl, grid))
                                 all_series.extend(compute_sheet_series_stats(z_lbl, sh_lbl, grid))
                             except Exception:
@@ -729,6 +1070,65 @@ def main():
                                     print(f"      [Sequence Alignment '{os.path.basename(nm)}': {len(headers)} FASTA sequence(s); first 5: {headers[:5]}]")
                             except Exception:
                                 pass
+                    # Auto-join companion CSVs in the same archive folder that share row counts (e.g. Label_info.csv + Data_for_plot.csv)
+                    # or share an explicit ID key column (e.g. 'gene', 'id', 'locus_tag', 'accession')
+                    if len(zip_csv_grids) >= 2:
+                        for idx1 in range(len(zip_csv_grids)):
+                            for idx2 in range(idx1 + 1, len(zip_csv_grids)):
+                                d1, sh1, g1 = zip_csv_grids[idx1]
+                                d2, sh2, g2 = zip_csv_grids[idx2]
+                                if d1 == d2 and len(g1) >= 4 and len(g1) == len(g2):
+                                    # Check if one has predominantly string labels and the other has numeric columns
+                                    s1 = compute_sheet_series_stats(z_lbl, sh1, g1)
+                                    s2 = compute_sheet_series_stats(z_lbl, sh2, g2)
+                                    if (not s1 and s2) or (s1 and not s2):
+                                        lbl_g, dat_g = (g1, g2) if not s1 else (g2, g1)
+                                        joined_g = [ (lbl_g[r_i] if r_i < len(lbl_g) else []) + (dat_g[r_i] if r_i < len(dat_g) else []) for r_i in range(len(g1)) ]
+                                        j_lbl = f"{sh1}+{sh2}"
+                                        info_lns, rep_fnds, cat_its = summarize_sheet_labels_and_replicates(z_lbl, j_lbl, joined_g)
+                                        for iln in info_lns:
+                                            if "[Named Category Rows" in iln:
+                                                print(f"  {iln}")
+                                        all_cat_items.extend(cat_its)
+                                elif len(g1) >= 4 and len(g2) >= 4:
+                                    h1 = [c.strip().lower() for c in g1[0]]
+                                    h2 = [c.strip().lower() for c in g2[0]]
+                                    shared_keys = [k for k in ("gene", "id", "gene_id", "locus", "locus_tag", "accession", "entry") if k in h1 and k in h2]
+                                    lbl_cols = ("legend_name", "symbol", "gene_name", "short_name", "label")
+                                    if shared_keys:
+                                        k_col = shared_keys[0]
+                                        # Identify which grid has a dedicated short label column (like 'legend_name')
+                                        lbl_info = None
+                                        if any(lc in h1 for lc in lbl_cols) and not any(lc in h2 for lc in lbl_cols):
+                                            lbl_info = (sh1, g1, h1, sh2, g2, h2)
+                                        elif any(lc in h2 for lc in lbl_cols) and not any(lc in h1 for lc in lbl_cols):
+                                            lbl_info = (sh2, g2, h2, sh1, g1, h1)
+                                        if lbl_info:
+                                            l_sh, l_g, l_h, d_sh, d_g, d_h = lbl_info
+                                            l_k_idx = l_h.index(k_col)
+                                            l_v_idx = next(l_h.index(lc) for lc in lbl_cols if lc in l_h)
+                                            d_k_idx = d_h.index(k_col)
+                                            key_to_lbl = {}
+                                            for r_row in l_g[1:]:
+                                                if l_k_idx < len(r_row) and l_v_idx < len(r_row):
+                                                    kv = r_row[l_k_idx].strip()
+                                                    lv = r_row[l_v_idx].strip()
+                                                    if kv and lv and lv.upper() not in ("NO_LEGEND_NAME", "NA", "N/A", "NONE", "NULL") and _try_float(lv) is None:
+                                                        key_to_lbl[kv] = lv
+                                            if key_to_lbl:
+                                                joined_g = [["legend_name"] + d_g[0]]
+                                                for r_row in d_g[1:]:
+                                                    if d_k_idx < len(r_row):
+                                                        kv = r_row[d_k_idx].strip()
+                                                        if kv in key_to_lbl:
+                                                            joined_g.append([key_to_lbl[kv]] + r_row)
+                                                if len(joined_g) >= 4:
+                                                    j_lbl = f"{d_sh}+{l_sh}"
+                                                    info_lns, rep_fnds, cat_its = summarize_sheet_labels_and_replicates(z_lbl, j_lbl, joined_g)
+                                                    for iln in info_lns:
+                                                        if "[Named Category Rows" in iln:
+                                                            print(f"  {iln}")
+                                                    all_cat_items.extend(cat_its)
             except Exception as e:
                 print(f"\nZIP Archive: {z_lbl} — ERROR reading zip: {e}")
 
@@ -751,7 +1151,7 @@ def main():
             print("  No numeric data series (>=2 values) detected.")
 
         if ms_txt:
-            cross_check_manuscript_claims(ms_txt, all_series)
+            cross_check_manuscript_claims(ms_txt, all_series, all_cat_items)
 
     for pdf_p in xfa_pdfs:
         fields = extract_xfa_pdf_fields(pdf_p)

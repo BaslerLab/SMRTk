@@ -149,6 +149,12 @@ def is_antonym_pair(w1, w2):
         {'typical', 'atypical'},
         {'biotic', 'prebiotic'},
         {'cellular', 'acellular'},
+        {'injected', 'infected'},
+        {'silicon', 'silica'},
+        {'stained', 'strained'},
+        {'adaptor', 'adapter'},
+        {'elution', 'dilution'},
+        {'adsorption', 'absorption'},
     ):
         return True
     for p1, p2 in ANTONYM_PREFIX_PAIRS:
@@ -246,7 +252,7 @@ def edit_distance_le1(a, b):
 
 
 def build_manuscript_legend_map(raw_lines):
-    """Extract a map of canonical display-item keys (e.g. 'Figure 1', 'Figure S5', 'Figure EV1', 'Video S1') to (ptag, title_preview)."""
+    """Extract a map of canonical display-item keys (e.g. 'Figure 1', 'Figure S5', 'Figure EV1', 'Video S1') to full legend text."""
     legend_map = {}
     leg_pat = re.compile(
         r'^(?:\[\[IMAGE:[^\]]+\]\]\s*)*(?:(Supplementary|Supplemental|Expanded\s+View|Extended\s+Data)\s+)?'
@@ -270,10 +276,98 @@ def build_manuscript_legend_map(raw_lines):
             mod = sup_prefix.lower()
             num_str = ('EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')) + num_str
         key = f"{kind} {num_str}"
-        first_sent = re.split(r'(?<=[.?!])\s+', rest)[0][:120]
+        # Use taxonomic-abbreviation-safe sentence split (do not split after single uppercase initial like 'B. thailandensis')
+        first_sent = re.split(r'(?<!\b[A-Z])(?<=[.?!])\s+(?=[A-Z0-9(\["])', rest)[0][:240]
         if key not in legend_map:
-            legend_map[key] = f"{ptag} {key}. {first_sent}"
+            legend_map[key] = f"{ptag} {key}. {first_sent} || {rest[:600]}"
     return legend_map
+
+
+def _extract_docx_power10_superscripts(docx_path):
+    """Return a set of (para_prefix_35, '10X') tuples where '10X' is genuinely formatted with <w:vertAlign w:val="superscript"/> in that paragraph."""
+    sup_p10 = set()
+    if not docx_path or not os.path.isfile(docx_path):
+        return sup_p10
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        with zipfile.ZipFile(docx_path) as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        for p in root.iter(f"{{{w_ns}}}p"):
+            prev_txt = ""
+            sup_counts = Counter()
+            for r in p.iter(f"{{{w_ns}}}r"):
+                rpr = r.find(f"{{{w_ns}}}rPr")
+                va = rpr.find(f"{{{w_ns}}}vertAlign") if rpr is not None else None
+                is_sup = va is not None and va.attrib.get(f"{{{w_ns}}}val") == "superscript"
+                t_str = "".join(t.text or "" for t in r.iter(f"{{{w_ns}}}t"))
+                if is_sup and t_str.strip().isdigit() and prev_txt.rstrip().endswith("10"):
+                    sup_counts["10" + t_str.strip()] += 1
+                prev_txt += t_str
+            if sup_counts:
+                p_norm = re.sub(r"\s+", " ", prev_txt.strip())[:35]
+                for p10_tok, s_cnt in sup_counts.items():
+                    tot_in_p = len(re.findall(rf"(?<![\^0-9.])\b{re.escape(p10_tok)}\b", prev_txt))
+                    if s_cnt >= max(1, tot_in_p):
+                        sup_p10.add((p_norm, p10_tok))
+    except Exception:
+        pass
+    return sup_p10
+
+
+def _extract_docx_gene_protein_italics(docx_path):
+    """Inspect word/document.xml for 4-5 char gene/protein symbols (e.g. lacZ/LacZ, recA/RecA, rpoS/RpoS) and track italic vs Roman runs per paragraph."""
+    italics_map = defaultdict(lambda: {"italic": [], "roman": []})
+    if not docx_path or not os.path.isfile(docx_path):
+        return italics_map
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        with zipfile.ZipFile(docx_path) as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        sym_re = re.compile(r"\b([A-Za-z]{3}[A-Z0-9]\d?)\b")
+        p_idx = 0
+        body = root.find(f"{{{w_ns}}}body")
+        if body is None:
+            return italics_map
+        for child in body:
+            if child.tag != f"{{{w_ns}}}p":
+                continue
+            full_p = "".join(t.text or "" for t in child.iter(f"{{{w_ns}}}t")).strip()
+            if not full_p:
+                continue
+            p_idx += 1
+            if re.match(r"^(?:references|bibliography)\b", full_p, re.I):
+                break
+            ptag = f"[P{p_idx}]"
+            # Merge adjacent runs with identical italic state before scanning tokens
+            merged_runs = []
+            for r in child.iter(f"{{{w_ns}}}r"):
+                rpr = r.find(f"{{{w_ns}}}rPr")
+                i_el = rpr.find(f"{{{w_ns}}}i") if rpr is not None else None
+                is_ital = i_el is not None and i_el.attrib.get(f"{{{w_ns}}}val", "true") not in ("false", "0")
+                t_str = "".join(t.text or "" for t in r.iter(f"{{{w_ns}}}t"))
+                if not t_str:
+                    continue
+                if merged_runs and merged_runs[-1][0] == is_ital:
+                    merged_runs[-1] = (is_ital, merged_runs[-1][1] + t_str)
+                else:
+                    merged_runs.append((is_ital, t_str))
+            for is_ital, seg_txt in merged_runs:
+                for m in sym_re.finditer(seg_txt):
+                    tok = m.group(1)
+                    if tok.isupper() or tok.islower() or tok.lower() in ("fig1", "fig2", "fig3", "fig4", "fig5", "fig6", "fig7", "fig8", "box1", "box2", "step1", "step2", "type1", "type2", "type6", "page1"):
+                        continue
+                    key_mode = "italic" if is_ital else "roman"
+                    if ptag not in italics_map[tok][key_mode]:
+                        italics_map[tok][key_mode].append(ptag)
+    except Exception:
+        pass
+    return italics_map
 
 
 def normalize_callout_key(callout_str):
@@ -334,6 +428,9 @@ def main():
     fmt_path = None
     if '--format-audit' in sys.argv:
         fmt_path = sys.argv[sys.argv.index('--format-audit') + 1]
+    docx_path = None
+    if '--docx' in sys.argv:
+        docx_path = sys.argv[sys.argv.index('--docx') + 1]
 
     # Collect companion / supplementary text files passed via positional args (sys.argv[2:])
     supp_txt_paths = []
@@ -343,14 +440,20 @@ def main():
             skip_next = False
             continue
         arg = sys.argv[idx_a]
-        if arg in ('--rebuttal', '--cover-letter', '--format-audit', '--ignore'):
+        if arg in ('--rebuttal', '--cover-letter', '--format-audit', '--ignore', '--docx'):
             skip_next = True
             continue
         if not arg.startswith('-') and os.path.isfile(arg) and arg.lower().endswith('.txt'):
             supp_txt_paths.append(arg)
 
     ignore_set = load_ignore_set()
-    raw_lines = [l for l in open(path, encoding='utf-8').read().splitlines() if not l.startswith('# MANUSCRIPT-AUDIT EXTRACT')]
+    all_file_lines = open(path, encoding='utf-8').read().splitlines()
+    if not docx_path and all_file_lines and all_file_lines[0].startswith('# MANUSCRIPT-AUDIT EXTRACT'):
+        m_dp = re.search(r'\bpath=([^|\n]+)', all_file_lines[0])
+        if m_dp and os.path.isfile(m_dp.group(1).strip()):
+            docx_path = m_dp.group(1).strip()
+    docx_sup_p10 = _extract_docx_power10_superscripts(docx_path)
+    raw_lines = [l for l in all_file_lines if not l.startswith('# MANUSCRIPT-AUDIT EXTRACT')]
     for sp in supp_txt_paths:
         sp_base = os.path.basename(sp)
         for idx_l, ln in enumerate(open(sp, encoding='utf-8', errors='replace').read().splitlines(), 1):
@@ -400,10 +503,12 @@ def main():
     print("== 1. CONSECUTIVE DUPLICATE WORDS & GARBLED DUPLICATED CLAUSES ==")
     dup_found = False
     for loc, clean in body_lines:
-        # 1a. Immediate duplicate word: "images images", "the the"
+        # 1a. Immediate duplicate word: "images images", "the the" (excluding valid 'in in vitro/vivo/situ/silico/utero <noun>')
         for m in re.finditer(r'\b([A-Za-z]{2,})\s+\1\b', clean, re.I):
             toks = m.group(0).split()
             if len(toks) == 2 and (toks[0].isupper() != toks[1].isupper()):
+                continue
+            if toks[0].lower() == 'in' and re.match(r'^\s*(?:vitro|vivo|situ|silico|utero|planta|ovo)\s+(?:models?|assays?|studies|systems?|conditions?|experiments?|cultures?|tests?|settings?|infections?|analyses|data|growth)\b', clean[m.end():], re.I):
                 continue
             print(f"  !! {loc}: repeated word '{m.group(0)}' in: ...{clean[max(0, m.start()-25):m.end()+35]}...")
             dup_found = True
@@ -443,16 +548,50 @@ def main():
         print("  None detected.")
 
     print("\n== 2. NOMENCLATURE, HOMOPHONES & NEAR-MISS TYPO AUDIT ==")
-    # 2a. Mutant tokens (Δ or ∆)
+    # 2a. Mutant tokens (Δ or ∆) and non-standard Greek/Unicode look-alike symbol mixing
     delta_chars = Counter()
+    delta_locs = defaultdict(list)
     mutants = defaultdict(list)
+    lookalike_symbol_locs = defaultdict(list)
+    y_tubulin_locs = []
+    g_tubulin_locs = []
+    nf_kb_latin_locs = []
+    nf_kb_greek_locs = []
     for loc, clean in body_lines:
         for m in re.finditer(r'([\u0394\u2206])([A-Za-z0-9_-]+)', clean):
             delta_chars[m.group(1)] += 1
+            if len(delta_locs[m.group(1)]) < 8:
+                delta_locs[m.group(1)].append(f"{loc} ('{m.group(0)}')")
             mutants[m.group(2)].append(loc)
+        for ch_sym, sym_desc in (
+            ('\u03d0', "curled beta 'ϐ' (U+03D0) instead of standard 'β' (U+03B2)"),
+            ('\u03d2', "hooked upsilon 'ϒ' (U+03D2) instead of standard 'γ' (U+03B3)"),
+            ('\u03f0', "kappa symbol 'ϰ' (U+03F0) instead of standard 'κ' (U+03BA)"),
+            ('\u03f5', "lunate epsilon 'ϵ' (U+03F5) instead of standard 'ε' (U+03B5)"),
+        ):
+            if ch_sym in clean:
+                ex_w = [w.strip('.,;:()[]') for w in clean.split() if ch_sym in w][:2]
+                lookalike_symbol_locs[sym_desc].append(f"{loc} ({'/'.join(ex_w)})")
+        if re.search(r'\bY-tubulin\b|\bIFN-Y\b|\bTNF-a\b', clean):
+            m_yt = re.search(r'\b(Y-tubulin|IFN-Y|TNF-a)\b', clean)
+            y_tubulin_locs.append(f"{loc} ('{m_yt.group(1)}')")
+        if re.search(r'\b\u03b3-tubulin\b|\bIFN-\u03b3\b', clean):
+            g_tubulin_locs.append(loc)
+        if re.search(r'\bNF-kB\b', clean):
+            nf_kb_latin_locs.append(loc)
+        if re.search(r'\bNF-\u03baB\b', clean):
+            nf_kb_greek_locs.append(loc)
     if len(delta_chars) > 1:
-        print(f"  [Note] Mixed Unicode delta characters used for mutants: "
-              f"U+0394 Greek Delta 'Δ' ({delta_chars['\u0394']}x) vs U+2206 Math Increment '∆' ({delta_chars['\u2206']}x)")
+        print(
+            f"  !! [UNICODE SYMBOL MIX — DELTA]: U+0394 Greek Delta 'Δ' ({delta_chars['\u0394']}x, e.g. {delta_locs['\u0394'][:4]}) "
+            f"vs U+2206 Math Increment '∆' ({delta_chars['\u2206']}x, at {delta_locs['\u2206'][:6]})"
+        )
+    for sym_desc, slocs in sorted(lookalike_symbol_locs.items()):
+        print(f"  !! [NON-STANDARD GREEK SYMBOL VARIANT]: {sym_desc} at {', '.join(slocs[:8])}")
+    if y_tubulin_locs:
+        print(f"  !! [LATIN-FOR-GREEK SYMBOL SUBSTITUTION]: Latin letter used instead of Greek symbol at {', '.join(y_tubulin_locs[:6])}")
+    if nf_kb_latin_locs and nf_kb_greek_locs:
+        print(f"  !! [GREEK/LATIN SYMBOL MIX]: 'NF-kB' (Latin 'k' at {nf_kb_latin_locs[:5]}) mixed with 'NF-κB' (Greek 'κ' at {nf_kb_greek_locs[:5]})")
     mut_names = sorted(mutants.keys())
     for i in range(len(mut_names)):
         for j in range(i + 1, len(mut_names)):
@@ -579,23 +718,35 @@ def main():
                 g2 = m.group(2) if m.lastindex and m.lastindex >= 2 else ""
                 print(f"  !! {loc}: {msg_tmpl.format(match=m.group(0), g2=g2)}")
 
-    # 2e. Bigram & singleton near-miss typo detector (with UK/US spelling mix separation)
+    # 2e. Bigram & singleton near-miss typo detector (with UK/US spelling mix separation and verbatim context snippets)
     bigram_counts = Counter()
     bigram_locs = defaultdict(list)
+    bigram_ctx = {}
     by_second_word = defaultdict(set)
     word_counts = Counter()
     word_locs = defaultdict(list)
+    word_ctx = {}
     for loc, clean in body_lines:
-        words = [w.lower() for w in re.findall(r'\b[A-Za-z][a-z]{4,}\b', clean)]
-        for w in words:
+        word_matches = list(re.finditer(r'\b[A-Za-z][a-z]{4,}\b', clean))
+        words = [m.group(0).lower() for m in word_matches]
+        for m_w, w in zip(word_matches, words):
             word_counts[w] += 1
             if len(word_locs[w]) < 3:
                 word_locs[w].append(loc)
+            if w not in word_ctx:
+                s_c = max(0, m_w.start() - 35)
+                e_c = min(len(clean), m_w.end() + 35)
+                word_ctx[w] = (m_w.group(0), clean[s_c:e_c].strip())
         for k in range(len(words) - 1):
             bg = (words[k], words[k + 1])
             bigram_counts[bg] += 1
             bigram_locs[bg].append(loc)
             by_second_word[words[k + 1]].add(words[k])
+            if bg not in bigram_ctx:
+                s_c = max(0, word_matches[k].start() - 30)
+                e_c = min(len(clean), word_matches[k + 1].end() + 30)
+                orig_bg = clean[word_matches[k].start():word_matches[k + 1].end()]
+                bigram_ctx[bg] = (orig_bg, clean[s_c:e_c].strip())
 
     reported_typo_words = set()
     uk_us_pairs = []
@@ -611,7 +762,8 @@ def main():
                     if is_antonym_pair(w1, alt_w1) or _is_inflection_pair(w1, alt_w1):
                         continue
                     reported_typo_words.add(w1)
-                    print(f"  !! Suspected typo in bigram {bigram_locs[(w1, w2)][0]}: '{w1} {w2}' (1x) "
+                    orig_bg, ctx_snip = bigram_ctx.get((w1, w2), (f"{w1} {w2}", ""))
+                    print(f"  !! Suspected typo in bigram {bigram_locs[(w1, w2)][0]}: '{orig_bg}' (1x, in \"...{ctx_snip}...\") "
                           f"vs frequent '{alt_w1} {w2}' ({bigram_counts[(alt_w1, w2)]}x)")
 
     frequent_words = [w for w, c in word_counts.items() if (c >= 4 and len(w) >= 7) or (c >= 2 and len(w) >= 9)]
@@ -622,7 +774,8 @@ def main():
                     uk_us_pairs.append((w, cnt, fw, word_counts[fw]))
                     break
                 if (w[:3] == fw[:3] or (w[0] == fw[0] and w[-3:] == fw[-3:])) and edit_distance_le1(w, fw) and not is_antonym_pair(w, fw) and not _is_inflection_pair(w, fw):
-                    print(f"  !! Suspected singleton spelling typo at {word_locs[w][0]}: '{w}' (1x in document) "
+                    orig_w, ctx_snip = word_ctx.get(w, (w, ""))
+                    print(f"  !! Suspected singleton spelling typo at {word_locs[w][0]}: '{orig_w}' (1x in document, in \"...{ctx_snip}...\") "
                           f"vs '{fw}' ({word_counts[fw]}x in document)")
                     break
 
@@ -653,6 +806,30 @@ def main():
             repo, num = m_ac.group(1), m_ac.group(2)
             expected_pfx = "GSE/GSM/GDS" if "geo" in repo.lower() or "omnibus" in repo.lower() else "PRJNA/PXD/E-MTAB"
             print(f"  !! {loc}: Bare numeric repository accession '{num}' after '{repo}' (missing official prefix such as {expected_pfx}{num})")
+
+    # 2g. Gene vs. Protein Casing & XML Italicization Consistency Check
+    italics_map = _extract_docx_gene_protein_italics(docx_path)
+    if italics_map:
+        by_stem = defaultdict(list)
+        for tok in italics_map:
+            by_stem[tok.lower()].append(tok)
+        for stem_low, variants in sorted(by_stem.items()):
+            tot_mentions = sum(len(italics_map[v]["italic"]) + len(italics_map[v]["roman"]) for v in variants)
+            if tot_mentions < 3:
+                continue
+            for v in sorted(variants):
+                it_locs = italics_map[v]["italic"]
+                rm_locs = italics_map[v]["roman"]
+                if it_locs and rm_locs:
+                    print(
+                        f"  !! [GENE/PROTEIN ITALICIZATION INCONSISTENCY on '{v}']: "
+                        f"italicized in {len(it_locs)} paragraph(s) ({it_locs[:4]}) vs non-italic Roman in {len(rm_locs)} paragraph(s) ({rm_locs[:4]})!"
+                    )
+                elif v[0].islower() and rm_locs and not it_locs and len(variants) >= 2:
+                    print(
+                        f"  !! [UNITALICIZED LOWERCASE GENE/ALLELE SYMBOL '{v}']: "
+                        f"lowercase-initial '{v}' appears in Roman (non-italic) font at {rm_locs[:4]} (whereas capitalized '{[x for x in variants if x != v][0]}' is also used in the manuscript)!"
+                    )
 
     print("\n== 3. UNIT, TIME ABBREVIATION & SPACING HYGIENE ==")
     unit_families = {
@@ -686,10 +863,12 @@ def main():
         for m_deg in re.finditer(r'(?:^|(?<=\s)|(?<=-))\d+\s*oC\b', clean):
             any_unit_mix = True
             print(f"  !! {loc}: ASCII letter 'o' used instead of degree symbol '°C' in '{m_deg.group(0)}'")
+        for m_ucomp in re.finditer(r'(?:[<>\u2264\u2265]\d+(?:\.\d+)?(?:h|min|s|ms)\b)', clean):
+            any_unit_mix = True
+            print(f"  !! {loc}: Unspaced comparator/time-unit expression '{m_ucomp.group(0)}'")
         # Check table rows for European comma decimal separators mixed with period decimals (e.g. '4,3' vs '4.3')
         if loc.startswith(('[T', '[Row')) or 'Row ' in loc:
             for m_cdec in re.finditer(r'(?<![\d,])\b(\d{1,2},\d{1,2})\b(?![\d,])', clean):
-                # Exclude integer lists like "1, 2" (space after comma is already excluded) or citation brackets
                 pre_c = clean[max(0, m_cdec.start() - 5):m_cdec.start()]
                 post_c = clean[m_cdec.end():m_cdec.end() + 5]
                 if '[' not in pre_c and ']' not in post_c and '(' not in pre_c:
@@ -702,7 +881,31 @@ def main():
             n_close = cleaned_parens.count(')')
             if n_open != n_close:
                 any_unit_mix = True
-                print(f"  !! {loc}: Unbalanced parentheses ({n_open} '(' vs {n_close} ')') in: \"{clean[:135]}...\"")
+                # Use character stack to report unambiguous direction and exact unclosed/unmatched snippet
+                p_stack = []
+                unmatched_closes = []
+                for ch_idx, ch in enumerate(cleaned_parens):
+                    if ch == '(':
+                        p_stack.append(ch_idx)
+                    elif ch == ')':
+                        if p_stack:
+                            p_stack.pop()
+                        else:
+                            unmatched_closes.append(ch_idx)
+                if n_open > n_close and p_stack:
+                    u_pos = p_stack[0]
+                    u_snip = cleaned_parens[u_pos:min(len(cleaned_parens), u_pos + 75)].strip()
+                    print(
+                        f"  !! {loc}: UNCLOSED PARENTHESIS — MISSING {n_open - n_close} CLOSING ')' "
+                        f"({n_open} '(' vs {n_close} ')' — ADD ')' to close \"{u_snip}\"; DO NOT delete existing ')'!): \"{clean[:135]}...\""
+                    )
+                else:
+                    u_pos = unmatched_closes[0] if unmatched_closes else 0
+                    u_snip = cleaned_parens[max(0, u_pos - 45):min(len(cleaned_parens), u_pos + 25)].strip()
+                    print(
+                        f"  !! {loc}: SURPLUS {n_close - n_open} CLOSING ')' "
+                        f"({n_open} '(' vs {n_close} ')' near \"{u_snip}\") in: \"{clean[:135]}...\""
+                    )
     if not any_unit_mix:
         print("  Unit abbreviations and spacing are uniform.")
 
@@ -717,11 +920,17 @@ def main():
             if len(vols) >= 2 and pcts:
                 print(f"  [Recipe check {loc}]: {sent.strip()}")
                 v_floats = [float(v) for v in vols]
+                p_floats = [float(p) for p in pcts]
                 total_v = max(v_floats)
                 for v in v_floats:
-                    if v < total_v:
+                    if 0 < v < total_v:
                         calc_pct = (v / total_v) * 100.0
                         print(f"     -> Calculated: {v} µL / {total_v} µL = {calc_pct:.4g}% v/v (stated % in sentence: {pcts}%)")
+                        if p_floats and all(abs(calc_pct - pf) / max(calc_pct, 1e-6) > 0.15 for pf in p_floats):
+                            print(
+                                f"  !! [DILUTION / CONCENTRATION ARITHMETIC MISMATCH {loc}]: {v:g} µL in {total_v:g} µL "
+                                f"equals {calc_pct:.4g}% v/v, whereas sentence states '{pcts[0]}%'!"
+                            )
 
     # 4b. Cross-table decimal value & unit anchor check (prevents false edits on table-backed numbers like '2.85 S' and flags prose-vs-table mismatches)
     table_decimals = defaultdict(list)
@@ -747,25 +956,69 @@ def main():
             print("  [Table-Anchored Decimal Values in Prose (verify unit/column alignment before editing!)]:")
             for an in anchored_notes[:15]:
                 print(an)
+        # Check for derivative-unit vs peak-position physical quantity confusion (e.g. '2.85 fringes/S' for a sedimentation coefficient peak '2.85 S')
+        for loc, clean in body_lines:
+            if loc.startswith(('[T', '[Row')) or 'Row ' in loc:
+                continue
+            for m_fu in re.finditer(r'\b(\d+\.\d+)\s*(fringes/S|g/L/S)\b', clean, re.I):
+                v_fu = m_fu.group(1)
+                if v_fu in table_decimals or re.search(r'\b(?:sedimentation|peak|coefficient|svedberg|monomer|dimer|oligomer)\b', clean, re.I):
+                    print(
+                        f"  !! [PHYSICAL QUANTITY / UNIT MISMATCH {loc}]: '{m_fu.group(0)}' uses derivative y-axis unit '{m_fu.group(2)}' "
+                        f"for a sedimentation coefficient peak position (should be Svedberg unit '{v_fu} S')!"
+                    )
 
-    # 4c. Statistical test vs replicate count (n = 2 pseudoreplication), hybrid test contradictions & boxplot IQR definition check
+    # 4c. Statistical test vs replicate count (n = 1 or 2 pseudoreplication), hybrid test contradictions & boxplot IQR definition check
     stat_anom_pat_hybrid = re.compile(
-        r'(?=.*\b(?:mann-whitney|wilcoxon|kruskal-wallis)\b)(?=.*\b(?:student|t-test|anova|tukey|dunnett)\b)',
+        r'(?=.*\b(?:mann-whitney|wilcoxon|kruskal-wallis)\b)(?=.*\b(?:student|t-test|anova|tukey|dunnett)\b)|'
+        r'\b(?:dip\s+t-?test|student[\'\u2019]?s?\s+anova|mann-whitney\s+t-?test|wilcoxon\s+anova)\b',
         re.I,
     )
     iqr_75_pat = re.compile(r'\b75\s*%\s*(?:interquartile\s+range|iqr)\b|\b25\s*%\s*(?:and|to|\u2013|-)\s*75\s*%\s*(?:interquartile\s+range|iqr)\b', re.I)
     or_menu_pat = re.compile(r'\b(?:stained|labeled|treated|analyzed|fitted|quantified)\s+(?:with|using|by)\s+[^.;]{3,40}\s+or\s+[^.;]{3,30}(?:respectively)?\.', re.I)
     for loc, clean in body_lines:
-        if re.search(r'\bn\s*=\s*2\b|\btwo\s+(?:biological|independent)\s+(?:replicates?|experiments?)\b', clean, re.I):
+        if re.search(r'\bn\s*=\s*[12]\b|\b(?:one|two|[12])\s+(?:biological|independent)\s+(?:replicates?|experiments?)\b', clean, re.I):
             if re.search(r'\b(?:t-test|student|anova|tukey|dunnett|sidak|\u0161id\u00e1k|mann-whitney|wilcoxon|p\s*[<=>]\s*0\.\d+)\b', clean, re.I):
-                print(f"  !! [STATISTICAL / REPLICATE ALERT {loc}]: n = 2 replicates paired with inferential statistical test in: \"{clean[:150]}...\"")
+                print(f"  !! [STATISTICAL / REPLICATE ALERT {loc}]: n <= 2 replicates paired with inferential statistical test in: \"{clean[:150]}...\"")
         for sent in re.split(r'(?<=[.?!])\s+', clean):
             if stat_anom_pat_hybrid.search(sent):
-                print(f"  !! [HYBRID PARAMETRIC/NON-PARAMETRIC STAT TEST DESCRIPTION {loc}]: \"{sent.strip()[:160]}\"")
+                print(f"  !! [HYBRID / MISNAMED PARAMETRIC-NONPARAMETRIC STAT TEST DESCRIPTION {loc}]: \"{sent.strip()[:160]}\"")
             if iqr_75_pat.search(sent):
                 print(f"  !! [BOXPLOT IQR DEFINITION ERROR {loc}]: '{iqr_75_pat.search(sent).group(0)}' (the interquartile range spans 50% of data between the 25th and 75th percentiles, not 75% IQR)")
             if or_menu_pat.search(sent):
                 print(f"  [Ambiguous 'or'-menu protocol phrasing {loc}]: \"{sent.strip()[:150]}\" (verify whether specific figures/assays are mapped to each option)")
+
+    # 4e. Equation Variable Redefinition & Sub-Diffraction Optical Resolution / Post-Expansion Calibration Checks
+    eq_var_defs = defaultdict(list)
+    eq_def_pat = re.compile(
+        r'\bwhere\s+([A-Za-z\u0391-\u03c9])\s+(?:is|denotes|represents)\s+(?:the\s+)?([^.,;()]{5,65})',
+        re.I,
+    )
+    opt_res_pat = re.compile(
+        r'\b(?:resolution|psf|fwhm|diffraction\s+limit)[^.;]{0,55}?\b([2-9]\d|1[0-7]\d)\s*nm\s*(?:post-?expansion|after\s+expansion)\b|'
+        r'\b([2-9]\d|1[0-7]\d)\s*nm\s*(?:post-?expansion|after\s+expansion)\s*(?:resolution|psf|fwhm)?\b',
+        re.I,
+    )
+    for loc, clean in body_lines:
+        for m_eq in eq_def_pat.finditer(clean):
+            v_sym = m_eq.group(1)
+            v_desc = m_eq.group(2).strip().lower()
+            if v_sym.lower() not in ('a', 'i'):
+                eq_var_defs[v_sym].append((loc, v_desc))
+        for m_or in opt_res_pat.finditer(clean):
+            print(
+                f"  !! [OPTICAL RESOLUTION / EXPANSION CALIBRATION ALERT {loc}]: '{m_or.group(0)}' "
+                f"(sub-200 nm optical resolution in expansion microscopy is the effective *pre-expansion* resolution obtained by dividing the ~250–300 nm diffraction limit by the expansion factor; physical *post-expansion* PSF width is larger, not 60–150 nm!): \"{clean[:150]}...\""
+            )
+    for v_sym, v_list in sorted(eq_var_defs.items()):
+        if len(v_list) >= 2:
+            descs = [d for _, d in v_list]
+            w_sets = [set(re.findall(r'\b[a-z]{4,}\b', d)) - {'concentration', 'value', 'number', 'parameter', 'constant', 'factor', 'term'} for d in descs]
+            if len(w_sets) >= 2 and w_sets[0] and w_sets[1] and not (w_sets[0] & w_sets[1]):
+                print(
+                    f"  !! [EQUATION VARIABLE REDEFINITION {v_list[0][0]} vs {v_list[1][0]}]: symbol '{v_sym}' is defined as '{v_list[0][1]}' at {v_list[0][0]} "
+                    f"but redefined as '{v_list[1][1]}' at {v_list[1][0]}!"
+                )
 
     # 4d. Cross-section threshold / cutoff & incubation parameter inventory
     thresholds = []
@@ -792,6 +1045,22 @@ def main():
         print("  Stated numerical thresholds / cutoffs across text (check for precision drift like >0.55 vs >0.555):")
         for loc, th_v, th_ctx in thresholds[:15]:
             print(f"    - {loc}: '{th_v}' in \"...{th_ctx}...\"")
+        # Actively flag precision drift when two decimal thresholds share a >=2-decimal prefix and differ only by a trailing digit (e.g. 0.55 vs 0.555)
+        th_decimals = []
+        for loc, th_v, th_ctx in thresholds:
+            m_num = re.search(r'\b(0\.\d{2,4})\b', th_v)
+            if m_num:
+                th_decimals.append((m_num.group(1), loc, th_v, th_ctx))
+        for i_t in range(len(th_decimals)):
+            for j_t in range(i_t + 1, len(th_decimals)):
+                d1, l1, v1, _ = th_decimals[i_t]
+                d2, l2, v2, _ = th_decimals[j_t]
+                if d1 != d2 and l1 != l2:
+                    short_d, long_d = (d1, d2) if len(d1) < len(d2) else (d2, d1)
+                    if len(short_d) >= 4 and len(long_d) == len(short_d) + 1 and long_d.startswith(short_d):
+                        print(
+                            f"  !! [THRESHOLD PRECISION DRIFT {l1} vs {l2}]: '{v1}' ({l1}) vs '{v2}' ({l2}) — verify intended cutoff precision!"
+                        )
     if dmso_pcts:
         print(f"  Stated DMSO concentrations across text: {dmso_pcts}")
     if time_windows:
@@ -950,7 +1219,7 @@ def main():
             re.I,
         )
         commit_pat = re.compile(
-            r'\b(?:we\s+(?:have\s+)?(?:added|revised|adapted|included|modified|updated|replaced|removed|corrected|clarified)|'
+            r'\b(?:we\s+(?:have\s+|now\s+)?(?:added|revised|adapted|included|modified|updated|replaced|removed|corrected|clarified|acknowledge|acknowledged|discuss|discussed|state|stated|mention|mentioned|show|shown|provide|provided|explain|explained|describe|described|report|reported)|'
             r'has\s+been\s+(?:added|revised|adapted|included|modified|updated|replaced|removed|corrected|clarified))\b[^.]{0,140}\.',
             re.I,
         )
@@ -961,7 +1230,6 @@ def main():
                 print(f"    !! {loc}: UNFULFILLED DRAFT/FUTURE PHRASING '{m.group(0)}' in: {clean}")
             for m_c in commit_pat.finditer(clean):
                 c_sent = m_c.group(0).strip()
-                # Check if the commitment includes a quoted string and whether that quote appears in the manuscript
                 quotes_in_c = re.findall(r'[\u201c"]([^\u201d"]{10,120})[\u201d"]', c_sent)
                 q_note = ""
                 if quotes_in_c:
@@ -986,39 +1254,50 @@ def main():
 
         print("\n  6d. Figure, Table & Video callouts in Rebuttal (side-by-side vs Manuscript Legends + Semantic Topic Check):")
         reb_stop = {'figure', 'figures', 'fig', 'figs', 'table', 'tables', 'video', 'videos', 'movie', 'movies', 'supplementary', 'supplemental', 'expanded', 'view', 'panel', 'panels', 'shown', 'shows', 'data', 'added', 'revised', 'new', 'now', 'see', 'also', 'with', 'from', 'that', 'this', 'were', 'have', 'been'}
+        # Filter out ubiquitous corpus/organism stems that appear in >=40% of manuscript legends (min 3 legends)
+        leg_stem_df = Counter()
+        for _leg_txt in legend_map.values():
+            for _st in {w.lower()[:6] for w in re.findall(r'\b[A-Za-z]{4,}\b', _leg_txt)}:
+                leg_stem_df[_st] += 1
+        ubiq_leg_thresh = max(3, int(len(legend_map) * 0.40))
+        reb_ubiq_stems = {st for st, df in leg_stem_df.items() if df >= ubiq_leg_thresh}
         for i, rl in enumerate(reb_lines, 1):
             ptag, clean = strip_ptag(rl)
             loc = ptag or f"Reb-L{i}"
+            # Skip quoted Reviewer prompt paragraphs when running rebuttal callout semantic checks
+            is_rev_prompt = bool(re.match(r'^\s*(?:\*\*)?(?:Reviewer\s*#?\s*\d+|Comment\s*#?\s*\d+|Major\s+(?:Comment|Point)|Minor\s+(?:Comment|Point)|Q\d+\s*[:.])', clean, re.I))
             for m in re.finditer(r'\b(?:(?:Supplementary|Supplemental|Expanded\s+View|Extended\s+Data)\s+)?(?:Figures?|Figs?\.?|Tables?|Videos?|Movies?)\s+(?:EV|ED|S)?\d+[A-Za-z]?\b', clean, re.I):
                 cited_raw = m.group(0)
                 norm_k = normalize_callout_key(cited_raw)
-                ms_leg = legend_map.get(norm_k) if norm_k else None
+                ms_leg_full = legend_map.get(norm_k) if norm_k else None
+                ms_leg = ms_leg_full.split(" || ")[0] if ms_leg_full else None
                 ctx_slice = clean[max(0, m.start() - 60):min(len(clean), m.end() + 80)]
                 print(f"    - {loc}: cites '{cited_raw}' in: ...{clean[max(0, m.start()-25):m.end()+55]}...")
                 if ms_leg:
                     print(f"        -> Manuscript legend: {ms_leg}")
-                    # Semantic topic overlap check across same-kind display items (catches e.g. 'video S4' cited for a topic in 'Video S1')
-                    ctx_words = {w.lower()[:6] for w in re.findall(r'\b[A-Za-z]{4,}\b', ctx_slice) if w.lower() not in reb_stop}
-                    leg_words = {w.lower()[:6] for w in re.findall(r'\b[A-Za-z]{4,}\b', ms_leg) if w.lower() not in reb_stop}
-                    if len(ctx_words) >= 2 and not (ctx_words & leg_words):
-                        kind_prefix = norm_k.split()[0] + " "
-                        best_alt_k, best_alt_ov = None, set()
-                        for cand_k, cand_leg in legend_map.items():
-                            if cand_k != norm_k and cand_k.startswith(kind_prefix):
-                                cw = {w.lower()[:6] for w in re.findall(r'\b[A-Za-z]{4,}\b', cand_leg) if w.lower() not in reb_stop}
-                                ov = ctx_words & cw
-                                if len(ov) > len(best_alt_ov):
-                                    best_alt_k, best_alt_ov = cand_k, ov
-                        if best_alt_k and len(best_alt_ov) >= 2:
-                            print(
-                                f"        !! SEMANTIC TOPIC MISMATCH ON REBUTTAL CALLOUT: '{cited_raw}' context shares 0 topic stems with {norm_k}, "
-                                f"but shares {sorted(best_alt_ov)} with {best_alt_k} ({legend_map[best_alt_k][:95]}...) — verify whether '{cited_raw}' is a wrong number!"
-                            )
-                elif norm_k and legend_map:
+                    if not is_rev_prompt:
+                        ctx_words = {w.lower()[:6] for w in re.findall(r'\b[A-Za-z]{4,}\b', ctx_slice) if w.lower() not in reb_stop} - reb_ubiq_stems
+                        leg_words = {w.lower()[:6] for w in re.findall(r'\b[A-Za-z]{4,}\b', ms_leg_full) if w.lower() not in reb_stop} - reb_ubiq_stems
+                        if len(ctx_words) >= 2 and not (ctx_words & leg_words):
+                            kind_prefix = norm_k.split()[0] + " "
+                            best_alt_k, best_alt_ov = None, set()
+                            for cand_k, cand_leg in legend_map.items():
+                                if cand_k != norm_k and cand_k.startswith(kind_prefix):
+                                    cw = ({w.lower()[:6] for w in re.findall(r'\b[A-Za-z]{4,}\b', cand_leg) if w.lower() not in reb_stop} - reb_ubiq_stems)
+                                    ov = ctx_words & cw
+                                    if len(ov) > len(best_alt_ov):
+                                        best_alt_k, best_alt_ov = cand_k, ov
+                            if best_alt_k and len(best_alt_ov) >= 2:
+                                print(
+                                    f"        !! SEMANTIC TOPIC MISMATCH ON REBUTTAL CALLOUT: '{cited_raw}' context shares 0 specific topic stems with {norm_k}, "
+                                    f"but shares {sorted(best_alt_ov)} with {best_alt_k} ({legend_map[best_alt_k].split(' || ')[0][:95]}...) — verify whether '{cited_raw}' is a wrong number!"
+                                )
+                elif norm_k and legend_map and not is_rev_prompt:
                     print(f"        !! WARNING: '{norm_k}' is NOT defined in manuscript legends (defined: {', '.join(sorted(legend_map.keys()))})")
 
         print("\n  6e. Rebuttal-Only Definitions / Clarifications Not Ported to Manuscript:")
         def_pat = re.compile(r'\b([A-Za-z0-9_-]{2,15})\s+(?:stands\s+for|refers\s+to|denotes|is\s+an\s+abbreviation\s+for|is\s+a\s+derivative\s+of)\s+([A-Za-z0-9\s,\-]{4,50}?)(?=[.,;)]|\band\b)', re.I)
+        op_thresh_pat = re.compile(r'\b([A-Za-z][A-Za-z0-9\s\-]{2,35}?)\s+(?:is\s+defined\s+as|was\s+defined\s+as|defined\s+by\s+a\s+threshold\s+of)\s+([^.;]{3,65}?\b\d+\.\d+\b[^.;]{0,25})', re.I)
         any_reb_def = False
         for i, rl in enumerate(reb_lines, 1):
             ptag, clean = strip_ptag(rl)
@@ -1028,6 +1307,13 @@ def main():
                 if term_long.lower() not in all_raw_lower:
                     any_reb_def = True
                     print(f"    !! {loc}: Rebuttal defines '{term_short}' as '{term_long}', but '{term_long}' does NOT appear anywhere in the manuscript!")
+            for m_ot in op_thresh_pat.finditer(clean):
+                t_concept, t_def = m_ot.group(1).strip(), m_ot.group(2).strip()
+                nums_in_def = re.findall(r'\b\d+\.\d+\b', t_def)
+                missing_nums = [n_v for n_v in nums_in_def if not re.search(rf'\b{re.escape(n_v)}\b', all_raw_lower)]
+                if missing_nums:
+                    any_reb_def = True
+                    print(f"    !! {loc}: Rebuttal defines operational threshold '{t_concept} is defined as {t_def}', but threshold value(s) {missing_nums} do NOT appear anywhere in the manuscript!")
         if not any_reb_def:
             print("    None detected.")
 
@@ -1095,8 +1381,8 @@ def main():
         for idx_b, (loc, clean) in enumerate(body_lines)
         if idx_b >= 4 and not loc.startswith(('[T', '[TABLE', '[Row')) and not re.match(r'^\s*(?:Figure|Fig\.?|Table|Supplementary|Expanded\s+View)\s+', clean, re.I)
     ]
-    acr_defs = defaultdict(list)       # ACR -> list of (idx_b, loc, expansion_preview)
-    acr_usages = defaultdict(list)     # ACR -> list of (idx_b, loc)
+    acr_defs = defaultdict(list)       # ACR -> list of (idx_b, char_start, char_end, loc, expansion_preview)
+    acr_usages = defaultdict(list)     # ACR -> list of (idx_b, char_pos, loc)
     def_paren_pat = re.compile(r'([A-Za-z][A-Za-z0-9\-\s/]{5,75}?)\s*\(\s*([A-Z][A-Za-z0-9\-]{1,7}s?)\s*\)')
 
     for idx_b, loc, clean in prose_body:
@@ -1120,30 +1406,31 @@ def main():
                 continue
             if acr_letters[0] in tail_initials and sum(1 for ch in acr_letters if ch in tail_joined) >= max(2, len(acr_letters) - 1):
                 exp_preview = " ".join(tail_words[-min(len(tail_words), len(acr) + 1):])
-                acr_defs[acr].append((idx_b, loc, exp_preview))
+                acr_defs[acr].append((idx_b, m_def.start(2), m_def.end(2), loc, exp_preview))
 
-        for m_u in re.finditer(r'\b([A-Z][A-Za-z0-9\-]{1,7})s?\b', clean):
-            tok = m_u.group(1)
+        for m_u in re.finditer(r'\b([A-Z][A-Za-z0-9\-]{1,8})(?:\'s|s)?\b', clean):
+            raw_tok = m_u.group(0)
+            tok = raw_tok[:-2] if raw_tok.endswith("'s") else (raw_tok[:-1] if (raw_tok.endswith('s') and len(raw_tok) >= 4 and raw_tok[:-1].isupper()) else raw_tok)
             if tok.upper() in std_acronyms or tok.lower() in ignore_set or tok.isdigit():
                 continue
             if sum(1 for c in tok if c.isupper()) >= 2:
-                acr_usages[tok].append((idx_b, loc))
+                acr_usages[tok].append((idx_b, m_u.start(), loc))
 
     acr_issues = 0
     for acr in sorted(acr_defs.keys()):
         defs = acr_defs[acr]
-        usages = acr_usages.get(acr, [])
-        first_def_idx, first_def_loc, first_exp = defs[0]
-        early_uses = [u_loc for u_idx, u_loc in usages if u_idx < first_def_idx]
+        usages = acr_usages.get(acr, []) + acr_usages.get(acr + 's', [])
+        first_def_idx, first_def_start, first_def_end, first_def_loc, first_exp = defs[0]
+        early_uses = [u_loc for u_idx, u_pos, u_loc in usages if (u_idx, u_pos) < (first_def_idx, first_def_start)]
         if early_uses:
             acr_issues += 1
             print(f"  !! [USED BEFORE DEFINITION]: '{acr}' is used at {early_uses[:3]} before its first expansion '{first_exp} ({acr})' at {first_def_loc}!")
         if len(defs) >= 2:
-            def_locs = [d_loc for _, d_loc, _ in defs]
+            def_locs = [d_loc for _, _, _, d_loc, _ in defs]
             if len(set(def_locs)) >= 2:
                 acr_issues += 1
                 print(f"  [Redundant Acronym Re-Definition]: '{acr}' ('{first_exp}') is defined {len(defs)} times across the text: {def_locs}")
-        later_uses = [u_loc for u_idx, u_loc in usages if u_idx > first_def_idx]
+        later_uses = [u_loc for u_idx, u_pos, u_loc in usages if (u_idx, u_pos) > (first_def_idx, first_def_end)]
         if not later_uses and not early_uses:
             acr_issues += 1
             print(f"  [Single-Use Defined Acronym]: '{acr}' is defined at {first_def_loc} ('{first_exp} ({acr})') but never used again in the manuscript body.")
@@ -1176,11 +1463,53 @@ def main():
         re.I,
     )
     stripped_sup_pat = re.compile(r'(?<![\^0-9.])\b(10[4-9])\s*(cells?|cfu|pfu|bacteria|particles|copies|virions|spores)\b', re.I)
+    camel_collision_pat = re.compile(r'\b([a-z]{2,})([A-Z][a-z]{1,}|\b[A-Z]\.)')
+    camel_allow_prefixes = {
+        'mneon', 'mgreen', 'mcherry', 'tdtomato', 'mscarlet', 'mvenus', 'mturquoise', 'mcerulean', 'mkate', 'mplum', 'mrfp',
+        'sfgfp', 'egfp', 'eyfp', 'ecfp', 'ebfp', 'ipsc', 'scrna', 'snrna', 'sirna', 'shrna', 'mirna', 'ncrna', 'rrna',
+        'trna', 'mrna', 'cdna', 'gdna', 'dsdna', 'ssdna', 'ddpcr', 'qpcr', 'rtqpcr', 'dntp', 'atp', 'gtp', 'ph', 'pka',
+        'kda', 'graphpad', 'imagej', 'flowjo', 'maxquant', 'cryosparc', 'chimerax', 'pymol', 'originpro', 'biorender',
+        'denovo', 'mcnemar', 'mann', 'levene', 'tukey', 'bonferroni', 'benjamini', 'schiff', 'van', 'von', 'mac', 'mc',
+        'ecoli', 'paeruginosa', 'bsubtilis', 'saureus', 'scerevisiae', 'celegans', 'dmelanogaster', 'mus', 'homo',
+        'nanoluc', 'halotag', 'snaptag', 'cliptag', 'his', 'flag', 'strep', 'duet', 'pet', 'pbad', 'puc',
+    }
+    glued_words_pat = re.compile(
+        r'\b(as(?:heparan|shown|described|previously|compared|indicated|expected|reported|observed)|'
+        r'which(?:subsequently|further|also|can|may|was|were|is|are)[a-z]*|'
+        r'that(?:the|this|these|was|were|is|are)[a-z]{2,}|'
+        r'with(?:the|this|these|out(?:the|this|these|a|an))\b)\b',
+        re.I,
+    )
+    double_period_pat = re.compile(r'(?:\]\.\s*\.|(?<!\.)\b[A-Za-z0-9\)]+\.\.(?!\.))')
+    asym_pct_pat = re.compile(
+        r'\b\d+(?:\.\d+)?\s*%[^.;]{3,65}?\band\s+(?:only\s+)?(\d+(?:\.\d+)?)\s+(?!%|percent\b|fold\b|times\b|cases\b|patients\b|samples\b|cells\b|strains\b|studies\b|articles\b|papers\b|replicates\b|experiments\b)(with|in|of|for|had|were|showed)\b',
+        re.I,
+    )
+    obj_corrupt_pat = re.compile(r'\b(10|20|40|60|63|100)3\s+(Oil|water|air|objective|NA|plan|apo)\b', re.I)
 
     for loc, clean in body_lines:
         for m_c in collision_pat.finditer(clean):
             gram_issues += 1
             print(f"  !! [TRACK-CHANGE / AUXILIARY MERGE COLLISION {loc}]: '{m_c.group(0)}' in \"...{clean[max(0, m_c.start()-25):m_c.end()+35]}...\"")
+        for m_cm in camel_collision_pat.finditer(clean):
+            full_cm = m_cm.group(0)
+            low_cm = full_cm.lower().rstrip('.')
+            if not any(low_cm.startswith(ap) for ap in camel_allow_prefixes) and m_cm.group(1) in ('so', 'in', 'of', 'to', 'on', 'at', 'by', 'as', 'is', 'it', 'or', 'be', 'we', 'he', 'an', 'no', 'if', 'up', 'do', 'go', 'my', 'me', 'us', 'and', 'for', 'the', 'but', 'not', 'with', 'from', 'that', 'this', 'were', 'have', 'been', 'when', 'where', 'which', 'while'):
+                gram_issues += 1
+                print(f"  !! [MISSING SPACE / WORD-MERGE COLLISION {loc}]: '{full_cm}' -> '{m_cm.group(1)} {m_cm.group(2)}' in \"...{clean[max(0, m_cm.start()-20):m_cm.end()+30]}...\"")
+        for m_gw in glued_words_pat.finditer(clean):
+            if m_gw.group(0).lower() != 'without':
+                gram_issues += 1
+                print(f"  !! [MISSING SPACE / GLUED WORDS {loc}]: '{m_gw.group(0)}' in \"...{clean[max(0, m_gw.start()-20):m_gw.end()+30]}...\"")
+        for m_dp in double_period_pat.finditer(clean):
+            gram_issues += 1
+            print(f"  !! [DOUBLE PERIOD PUNCTUATION {loc}]: '{m_dp.group(0)}' in \"...{clean[max(0, m_dp.start()-25):m_dp.end()+25]}...\"")
+        for m_ap in asym_pct_pat.finditer(clean):
+            gram_issues += 1
+            print(f"  !! [ASYMMETRIC PARALLEL PERCENTAGE CLAUSE {loc}]: '{m_ap.group(1)} {m_ap.group(2)}' is missing '%' symbol in parallel with preceding percentage: \"{m_ap.group(0)}\"")
+        for m_ob in obj_corrupt_pat.finditer(clean):
+            gram_issues += 1
+            print(f"  !! [FONT ENCODING / SYMBOL CORRUPTION {loc}]: '{m_ob.group(0)}' (likely '{m_ob.group(1)}× {m_ob.group(2)}' with '×' corrupted to '3')")
         for m_av in a_before_vowel_pat.finditer(clean):
             gram_issues += 1
             print(f"  [Article 'a' vs 'an' mismatch {loc}]: '{m_av.group(0)}' -> should be 'an {m_av.group(1)}'")
@@ -1191,9 +1520,14 @@ def main():
             gram_issues += 1
             print(f"  [Double comparative / redundant qualifier {loc}]: '{m_dc.group(0)}' in \"...{clean[max(0, m_dc.start()-20):m_dc.end()+25]}...\"")
         for m_ss in stripped_sup_pat.finditer(clean):
-            gram_issues += 1
             p10 = m_ss.group(1)
-            print(f"  !! [UNFORMATTED POWER-OF-10 SUPERSCRIPT {loc}]: '{m_ss.group(0)}' (likely stripped superscript '10^{p10[2:]} {m_ss.group(2)}')")
+            # Skip only if THIS specific paragraph has all occurrences of p10 formatted with <w:vertAlign w:val="superscript"/> in word/document.xml
+            clean_no_img = re.sub(r'^(?:\[\[IMAGE:[^\]]+\]\]\s*)+', '', clean).strip()
+            p_key = (re.sub(r'\s+', ' ', clean_no_img)[:35], p10)
+            if p_key in docx_sup_p10:
+                continue
+            gram_issues += 1
+            print(f"  !! [UNFORMATTED POWER-OF-10 SUPERSCRIPT {loc}]: '{m_ss.group(0)}' (plain-text '10{p10[2:]}' without superscript formatting -> should be '10^{p10[2:]} {m_ss.group(2)}')")
 
     # 9b. SI & Unit Formatting Hygiene (within-document mixing of uM/µM, mL/ml, h/hr/hrs, 37°C/37 °C)
     full_body_str = "\n".join(clean for _, clean in body_lines)
@@ -1324,10 +1658,25 @@ def main():
                 if best_match:
                     r_loc, r_s, shared_t, r_quants, r_neg = best_match
                     if s_quants and r_quants and set(q.lower().replace(' ', '') for q in s_quants) != set(q.lower().replace(' ', '') for q in r_quants):
-                        cs_flags += 1
-                        print(f"  !! [CROSS-SECTION QUANTITATIVE DRIFT ({target_sec} {s_loc} vs Results {r_loc})]:")
-                        print(f"     {target_sec} ({s_loc}, states {s_quants}): \"{s_txt[:150]}\"")
-                        print(f"     Results  ({r_loc}, states {r_quants}): \"{r_s[:150]}\"")
+                        # Suppress false drift if one sentence gives a range (e.g. '8- to 10-fold' or '8–10%') and the other gives a value inside that range (e.g. '9-fold')
+                        range_in_r = re.search(r'\b(\d+(?:\.\d+)?)\s*(?:-?\s*to\s*|\u2013|-)\s*(\d+(?:\.\d+)?)\s*(?:-fold|%)', r_s, re.I)
+                        range_in_s = re.search(r'\b(\d+(?:\.\d+)?)\s*(?:-?\s*to\s*|\u2013|-)\s*(\d+(?:\.\d+)?)\s*(?:-fold|%)', s_txt, re.I)
+                        is_within_range = False
+                        if range_in_r:
+                            lo, hi = float(range_in_r.group(1)), float(range_in_r.group(2))
+                            s_nums = [float(re.search(r'\d+(?:\.\d+)?', q).group(0)) for q in s_quants if re.search(r'\d+(?:\.\d+)?', q)]
+                            if s_nums and all(lo <= v <= hi for v in s_nums):
+                                is_within_range = True
+                        elif range_in_s:
+                            lo, hi = float(range_in_s.group(1)), float(range_in_s.group(2))
+                            r_nums = [float(re.search(r'\d+(?:\.\d+)?', q).group(0)) for q in r_quants if re.search(r'\d+(?:\.\d+)?', q)]
+                            if r_nums and all(lo <= v <= hi for v in r_nums):
+                                is_within_range = True
+                        if not is_within_range:
+                            cs_flags += 1
+                            print(f"  !! [CROSS-SECTION QUANTITATIVE DRIFT ({target_sec} {s_loc} vs Results {r_loc})]:")
+                            print(f"     {target_sec} ({s_loc}, states {s_quants}): \"{s_txt[:150]}\"")
+                            print(f"     Results  ({r_loc}, states {r_quants}): \"{r_s[:150]}\"")
                     elif s_neg != r_neg and best_ov >= 5:
                         cs_flags += 1
                         print(f"  ? [CROSS-SECTION POLARITY / NEGATION CONTRAST ({target_sec} {s_loc} vs Results {r_loc}, shared={sorted(shared_t)[:6]})]:")
@@ -1335,6 +1684,70 @@ def main():
                         print(f"     Results  ({r_loc}): \"{r_s[:150]}\"")
     if cs_flags == 0:
         print("  No cross-section quantitative or polarity conflicts detected between Abstract, Results, and Discussion.")
+
+    print("\n== 12. SAMPLE/STRAIN TABLE <-> FIGURE LEGEND REPORTER/TAG & PROTOCOL PARAMETER CROSS-CHECK ==")
+    sec12_issues = 0
+    # 12a. Extract fluorescent protein / epitope tag mappings from table rows (e.g. ProtA-mNG vs ProtA-mGL, TssA-msfGFP vs clpV-mCherry2)
+    fp_tag_re = re.compile(
+        r'\b([A-Za-z][A-Za-z0-9]{1,8})-(mNeonGreen|mGreenLantern|mNG|mGL|mCherry2?|mScarlet(?:-I)?|tdTomato|msfGFP|sfGFP|eGFP|GFP|eYFP|YFP|eCFP|CFP|mRFP|mVenus|mTurquoise2?|HaloTag|SNAP|FLAG|His6|VSV-G)\b',
+        re.I,
+    )
+    fp_canon_map = {
+        'mneongreen': 'mNG/mNeonGreen', 'mng': 'mNG/mNeonGreen',
+        'mgreenlantern': 'mGL/mGreenLantern', 'mgl': 'mGL/mGreenLantern',
+        'mcherry': 'mCherry', 'mcherry2': 'mCherry2', 'mscarlet': 'mScarlet', 'mscarlet-i': 'mScarlet', 'tdtomato': 'tdTomato',
+        'msfgfp': 'msfGFP/sfGFP', 'sfgfp': 'msfGFP/sfGFP', 'egfp': 'GFP/eGFP', 'gfp': 'GFP/eGFP',
+        'eyfp': 'YFP', 'yfp': 'YFP', 'ecfp': 'CFP', 'cfp': 'CFP', 'mrfp': 'mRFP', 'mvenus': 'mVenus',
+    }
+    tbl_fusions = defaultdict(lambda: defaultdict(list))
+    prose_fusions = defaultdict(lambda: defaultdict(list))
+    tbl_full_pairs = defaultdict(list)    # (target_low, canon_tag) -> [(loc, raw)]
+    prose_full_pairs = defaultdict(list)  # (target_low, canon_tag) -> [(loc, raw)]
+    for loc, clean in body_lines:
+        is_tbl = loc.startswith(('[T', '[Row')) or 'Row ' in loc or '|' in clean
+        for m_fp in fp_tag_re.finditer(clean):
+            target_p = m_fp.group(1)
+            target_low = target_p.lower()
+            raw_tag = m_fp.group(2)
+            canon_tag = fp_canon_map.get(raw_tag.lower(), raw_tag)
+            if is_tbl:
+                tbl_fusions[target_low][canon_tag].append((loc, m_fp.group(0)))
+                tbl_full_pairs[(target_low, canon_tag)].append((loc, m_fp.group(0)))
+            else:
+                prose_fusions[target_low][canon_tag].append((loc, m_fp.group(0)))
+                prose_full_pairs[(target_low, canon_tag)].append((loc, m_fp.group(0)))
+    for target_low, p_tags in sorted(prose_fusions.items()):
+        if target_low in tbl_fusions:
+            t_tags = tbl_fusions[target_low]
+            for c_tag, p_locs in p_tags.items():
+                if c_tag not in t_tags and t_tags:
+                    sec12_issues += 1
+                    print(
+                        f"  !! [STRAIN TABLE <-> PROSE/LEGEND REPORTER TAG MISMATCH on '{p_locs[0][1].split('-')[0]}']: "
+                        f"prose/legend cites '{p_locs[0][1]}' at {[l for l, _ in p_locs[:4]]}, whereas the strain/construct table only defines "
+                        f"{ {k: [x[0] for x in v[:3]] for k, v in t_tags.items()} }!"
+                    )
+        elif len(tbl_full_pairs) >= 2:
+            # Target protein + reporter fusion in prose/legend is completely absent from the strain/construct table
+            for c_tag, p_locs in p_tags.items():
+                sec12_issues += 1
+                defined_summary = sorted({v[0][1] for v in tbl_full_pairs.values()})
+                print(
+                    f"  !! [STRAIN TABLE <-> PROSE/LEGEND CONSTRUCT MISMATCH]: "
+                    f"prose/legend cites fusion construct '{p_locs[0][1]}' at {[l for l, _ in p_locs[:4]]}, "
+                    f"which is NOT listed anywhere in the strain/construct table (table defines: {defined_summary[:8]})!"
+                )
+        if 'mNG/mNeonGreen' in p_tags and 'mGL/mGreenLantern' in p_tags:
+            c1, c2 = len(p_tags['mNG/mNeonGreen']), len(p_tags['mGL/mGreenLantern'])
+            if min(c1, c2) <= 2:
+                sec12_issues += 1
+                print(
+                    f"  !! [SUSPECTED REPORTER TAG NOMENCLATURE MIX on '{target_low}']: "
+                    f"'{target_low}' appears with both mNG/mNeonGreen ({c1}x at {[l for l, _ in p_tags['mNG/mNeonGreen'][:3]]}) "
+                    f"and mGL/mGreenLantern ({c2}x at {[l for l, _ in p_tags['mGL/mGreenLantern'][:3]]}) — verify against strain table!"
+                )
+    if sec12_issues == 0:
+        print("  All inspected fusion reporter tags are consistent between tables and prose/legends.")
 
 
 if __name__ == '__main__':

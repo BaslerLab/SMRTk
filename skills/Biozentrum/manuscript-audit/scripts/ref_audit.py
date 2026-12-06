@@ -68,6 +68,10 @@ UNIT_OR_MATH_STEMS = {
     'ne', 'na', 'mg', 'al', 'si', 'cl', 'ar', 'ca', 'sc', 'ti', 'cr', 'mn', 'fe', 'co',
     'ni', 'cu', 'zn', 'ga', 'ge', 'se', 'br', 'kr', 'rb', 'sr', 'zr', 'nb', 'mo', 'ru',
     'rh', 'pd', 'ag', 'cd', 'sn', 'sb', 'te', 'xe', 'cs', 'ba', 'la', 'ce', 'pr', 'nd',
+    'ggplot', 'bowtie', 'deseq', 'tophat', 'hisat', 'minimap', 'samtools', 'bedtools',
+    'cas', 'spcas', 'sacas', 'g1', 'g2', 's1', 'm1', 'm2', 'th1', 'th2', 'th17', 'cd',
+    'il', 'ifn', 'tnf', 'tgf', 'fgf', 'egf', 'vegf', 'pdgf', 'igf', 'tlr', 'nlr',
+    'stat', 'mapk', 'erk', 'jnk', 'akt', 'mtor', 'ampk', 'pi3k', 'hif', 'r2', 'chi', 'ln',
 }
 
 
@@ -109,6 +113,7 @@ def _parse_author_year_from_ref(ref_text):
     # Strip URLs, DOIs, and page ranges before extracting year so DOI segments (.2007., .2018.) are never mistaken for years
     s_no_doi = re.sub(r'https?://\S+|doi\s*:?\s*10\.\S+|\b10\.\d{4,9}/\S+', ' ', s, flags=re.I)
     s_no_doi = re.sub(r'\b\d{1,5}\s*[\u2013\u2014-]\s*\d{1,5}\b', ' ', s_no_doi)
+    s_no_doi = re.sub(r'\[?\b(?:cited|accessed|retrieved|visited)(?:\s+on)?\s+[^\];.)]{3,35}\]?', ' ', s_no_doi, flags=re.I)
     # Prefer year in parentheses (2020a) or after author block
     m_yr = re.search(r'\(\s*((?:19|20)\d{2}[a-z]?)\s*\)', s_no_doi)
     if not m_yr:
@@ -407,12 +412,16 @@ def extract_numeric_callouts(text, max_ref, allow_superscript=True, recurring_to
     if not allow_superscript:
         return cites
 
-    # 2. Superscript-flattened citations after punctuation: e.g. "word.1,2", "word,6–8", "word)15", "word”12"
+    # 2. Superscript-flattened citations after punctuation or closing paren/bracket: e.g. "word.1,2", "word,6–8", "(v4.0.3)59.", "word”12"
     punct_sup_pat = re.compile(
-        r'(?:(?<=[A-Za-z]{3}\.)|(?<=[A-Za-z\)\u201d"\u2019\'][.,;]))'
+        r'(?:(?<=[A-Za-z]{3}\.)|(?<=[A-Za-z\)\]\u201d"\u2019\'][.,;])|(?<=[A-Za-z0-9]\))|(?<=[A-Za-z0-9]\]))'
         r'(\d{1,3}(?:[,;\u2013\u2014-]\d{1,3})*)(?=[.,;:)\s]|$)(?!\.[A-Za-z0-9])'
     )
     for m in punct_sup_pat.finditer(text):
+        # Avoid treating math powers like "(x + y)2" as citations when single digit 2 or 3 follows a short math group
+        prefix_ctx = text[max(0, m.start() - 15):m.start()]
+        if m.group(1) in ('2', '3') and re.search(r'[=+\-*/\u00d7]\s*[^()]*\)$|\b(?:mm|cm|nm|um|\u03bcm|\u00b5m|m|s)\)$', prefix_ctx, re.I):
+            continue
         cites.update(_parse_num_expr(m.group(1), max_ref))
 
     # 3. Superscript-flattened citations attached directly to end of a word:
@@ -443,22 +452,29 @@ def extract_numeric_callouts(text, max_ref, allow_superscript=True, recurring_to
     return cites
 
 
-def _harvest_corpus_binomials(body_text, refs):
+def _harvest_corpus_binomials(body_text, refs, extra_texts=None):
     """Harvest Latin binomial pairs (genus_lower, species_lower) and abbreviated (g_initial, species_lower)
-    from the manuscript body and reference list, supplemented by standard taxonomic genus suffixes.
+    from the manuscript body, reference list, and optional CSL-JSON titles/abstracts, supplemented by standard taxonomic suffixes.
     """
     full_binomials = set()
     abbr_binomials = set()
-    combined = (body_text or "") + "\n" + "\n".join(refs.values())
-    # Look for standard lowercase species epithets after a Genus that is also abbreviated as 'G. species' in text,
-    # or whose genus/species carries a standard Latin taxonomic suffix.
+    extra_str = "\n".join(extra_texts) if extra_texts else ""
+    combined = (body_text or "") + "\n" + "\n".join(refs.values()) + "\n" + extra_str
     tax_genus_re = re.compile(
-        r'^(?:[A-Z][a-z]+(?:omonas|bacter|coccus|bacillus|myces|vibrio|ella|spira|clostridium|plasma|phaga|monas|trichum|spora|rhizobium|virus|phyta|cystis|zoon|nema)|'
+        r'^(?:[A-Z][a-z]+(?:omonas|bacter|coccus|bacillus|myces|vibrio|ella|spira|clostridium|plasma|phaga|monas|trichum|spora|rhizobium|virus|phyta|cystis|zoon|nema|bacterium|spirillum|borrelia|treponema|leptospira|coxie|actinobacillus|photobacterium|alcanivorax|marinobacter|desulfovibrio|geobacter|myxococcus|bdellovibrio|caulobacter|sphingomonas|azospirillum|rhodobacter|paracoccus|zymomonas|gluconobacter|acetobacter|nocardia|rhodococcus|actinoplanes|frankia|micrococcus|arthrobacter|brevibacterium|propionibacterium|cutibacterium|bifidobacterium|pediococcus|leuconostoc|oenococcus|weissella|brochothrix|erysipelothrix|paenibacillus|breyibacillus|alicydobacillus|geobacillus|anozybacillus|clostridioides|peptostreptococcus|ruminococcus|faecalibacterium|roseburia|blautia|eubacterium|tannerella|flavobacterium|cytophaga|sphingobacterium|capnocytophaga|chryseobacterium|verrucomicrobium|planctomyces|gemmata|pirellula|chlamydophila|spiroplasma|acholeplasma|phytoplasma|synechocystis|prochlorococcus|anabaena|nostoc|oscillatoria|microcystis|aquifex|thermotoga)|'
         r'Escherichia|Pseudomonas|Staphylococcus|Streptococcus|Salmonella|Bacillus|Saccharomyces|Candida|Aspergillus|'
-        r'Plasmodium|Caenorhabditis|Drosophila|Arabidopsis|Danio|Xenopus|Mus|Rattus|Homo)$'
+        r'Plasmodium|Caenorhabditis|Drosophila|Arabidopsis|Danio|Xenopus|Mus|Rattus|Homo|Vibrio|Yersinia|Klebsiella|'
+        r'Acinetobacter|Burkholderia|Listeria|Mycobacterium|Clostridium|Bacteroides|Helicobacter|Campylobacter|'
+        r'Neisseria|Haemophilus|Legionella|Brucella|Francisella|Chlamydia|Borrelia|Treponema|Rickettsia|Enterococcus|'
+        r'Lactobacillus|Corynebacterium|Streptomyces|Cryptococcus|Fusarium|Magnaporthe|Botrytis|Ustilago|Schizosaccharomyces|'
+        r'Neurospora|Dictyostelium|Trypanosoma|Leishmania|Toxoplasma|Entamoeba|Giardia|Chlamydomonas|Physcomitrella|'
+        r'Proteus|Shigella|Serratia|Enterobacter|Citrobacter|Morganella|Providencia|Cronobacter|Aeromonas|Shewanella|'
+        r'Ralstonia|Stenotrophomonas|Xanthomonas|Agrobacterium|Bartonella|Bordetella|Pasteurella|Gardnerella|Lactococcus|'
+        r'Fusobacterium|Prevotella|Porphyromonas|Akkermansia|Mycoplasma|Ureaplasma|Synechococcus|Deinococcus|Thermus|'
+        r'Zea|Oryza|Triticum|Hordeum|Glycine|Medicago|Solanum|Nicotiana|Gallus|Sus|Bos|Ovis|Canis|Felis|Macaca|Pan)$'
     )
     tax_species_re = re.compile(
-        r'^[a-z]{3,}(?:ensis|iensis|ii|ae|is|us|um|ans|icans|fera|phila|philus|lytica|lyticus|genes|gena|cola|vorans|formis|oides|coli|ogaster)$'
+        r'^[a-z]{3,}(?:ensis|iensis|ii|ei|ae|is|us|um|ans|icans|fera|phila|philus|lytica|lyticus|genes|gena|cola|vorans|formis|oides|coli|ogaster|bilis|ilis|alis|aris|atus|ata|atum|icus|ica|icum|inus|ina|inum|osus|osa|osum|eus|ea|eum)$'
     )
     common_english_stop = {
         'cells', 'strains', 'species', 'mutants', 'proteins', 'genes', 'infection', 'infections', 'growth',
@@ -475,6 +491,10 @@ def _harvest_corpus_binomials(body_text, refs):
         'human', 'humans', 'organs', 'means', 'plans', 'scans', 'spans', 'trans', 'domains', 'chains', 'grains',
         'brains', 'stains', 'trains', 'remains', 'contains', 'maintains', 'obtains', 'explains', 'sustains',
         'formulae', 'larvae', 'pupae', 'algae', 'fungi', 'stimuli', 'nuclei', 'loci', 'foci', 'radii', 'termini',
+        'general', 'special', 'normal', 'formal', 'final', 'total', 'local', 'global', 'central', 'natural',
+        'structural', 'functional', 'bacterial', 'viral', 'fungal', 'clinical', 'chemical', 'physical',
+        'biological', 'molecular', 'cellular', 'nuclear', 'similar', 'regular', 'particular', 'popular',
+        'various', 'previous', 'serious', 'obvious', 'continuous', 'simultaneous', 'spontaneous', 'homogeneous',
     }
     # 1. Abbreviated 'G. species' in body text or references
     abbr_candidates = set()
@@ -485,6 +505,7 @@ def _harvest_corpus_binomials(body_text, refs):
             if tax_species_re.match(sp):
                 abbr_binomials.add((g_init, sp))
     # 2. Full 'Genus species' in body text or references where species is lowercase
+    known_genera_initials = set()
     for m in re.finditer(r'\b([A-Z][a-z]{3,})\s+([a-z]{4,})\b', combined):
         g, sp = m.group(1), m.group(2)
         if sp.lower() in common_english_stop:
@@ -492,10 +513,15 @@ def _harvest_corpus_binomials(body_text, refs):
         if tax_genus_re.match(g) or (g[0].lower(), sp.lower()) in abbr_candidates:
             full_binomials.add((g.lower(), sp.lower()))
             abbr_binomials.add((g[0].lower(), sp.lower()))
-    return full_binomials, abbr_binomials, tax_genus_re
+            known_genera_initials.add(g[0].lower())
+    # 3. Transitive Genus Linking: any abbreviated 'G. species' candidate whose initial matches a confirmed Genus in the corpus
+    for g_init, sp in abbr_candidates:
+        if g_init in known_genera_initials:
+            abbr_binomials.add((g_init, sp))
+    return full_binomials, abbr_binomials, tax_genus_re, tax_species_re, common_english_stop
 
 
-def audit_ref_formatting(refs, ref_ptags, body_text=""):
+def audit_ref_formatting(refs, ref_ptags, body_text="", extra_binomial_texts=None, csl_items=None):
     """Check each reference entry for formatting corruptions, missing year/journal/volume/pages, disguised preprints, or broken words."""
     issues = []
     all_words = set()
@@ -503,7 +529,22 @@ def audit_ref_formatting(refs, ref_ptags, body_text=""):
         for w in re.findall(r'\b[a-zA-Z]{6,}\b', t):
             all_words.add(w.lower())
 
-    full_binomials, abbr_binomials, tax_genus_re = _harvest_corpus_binomials(body_text, refs)
+    full_binomials, abbr_binomials, tax_genus_re, tax_species_re, common_english_stop = _harvest_corpus_binomials(
+        body_text, refs, extra_texts=extra_binomial_texts
+    )
+
+    # Index CSL-JSON items by DOI and by normalized title prefix for completeness cross-checks
+    csl_by_doi = {}
+    csl_by_title = {}
+    for item in (csl_items or []):
+        if not isinstance(item, dict):
+            continue
+        d_val = (item.get("DOI") or item.get("doi") or "").strip().rstrip(".,;)").lower()
+        if d_val:
+            csl_by_doi[d_val] = item
+        t_val = re.sub(r"[^a-z0-9]+", " ", (item.get("title") or "").lower()).strip()
+        if len(t_val) >= 20:
+            csl_by_title[t_val[:45]] = item
 
     # Check for duplicate DOIs across distinct reference numbers
     doi_to_refs = {}
@@ -534,6 +575,7 @@ def audit_ref_formatting(refs, ref_ptags, body_text=""):
 
         t_no_doi = re.sub(r'https?://\S+|doi\s*:?\s*10\.\S+|\b10\.\d{4,9}/\S+', '', t, flags=re.I).strip()
         t_no_doi_no_pages = re.sub(r'\b\d{1,5}\s*[\u2013\u2014-]\s*\d{1,5}\b', ' ', t_no_doi)
+        t_no_doi_no_pages = re.sub(r'\[?\b(?:cited|accessed|retrieved|visited)(?:\s+on)?\s+[^\];.)]{3,35}\]?', ' ', t_no_doi_no_pages, flags=re.I)
 
         if not re.search(r'\b(?:19|20)\d{2}[a-z]?\b', t_no_doi_no_pages):
             issues.append((n, loc, "Missing 4-digit publication year (19xx/20xx) outside DOI/page range", t))
@@ -543,8 +585,13 @@ def audit_ref_formatting(refs, ref_ptags, body_text=""):
         if len(entry_dois) >= 2:
             issues.append((n, loc, f"Intra-entry duplicate DOI string ({len(entry_dois)} occurrences: {entry_dois})", t))
 
-        # DOI placed in journal title slot (immediately before volume/page/year)
-        if re.search(r'\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\s*,\s*\d{1,4}\b|\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\s*\(\s*(?:19|20)\d{2}\s*\)', t):
+        # DOI placed in journal title slot (immediately before volume/page/year, with or without comma)
+        if re.search(
+            r'(?<!doi:\s)(?<!doi:)\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\s*,?\s+\d{1,4}\s*[,:(]\s*\d|'
+            r'(?<!doi:\s)(?<!doi:)\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\s*\(\s*(?:19|20)\d{2}\s*\)',
+            t,
+            re.I,
+        ):
             issues.append((n, loc, "DOI string placed in journal title slot (missing journal name before volume/year)", t))
 
         # Duplicated web-scraper YYYY Vol:Issue Vol, Pages pattern (e.g. "2020 202:5 202, 1343–1354")
@@ -552,10 +599,13 @@ def audit_ref_formatting(refs, ref_ptags, body_text=""):
         if m_dup_vol:
             issues.append((n, loc, f"Duplicated year/volume:issue metadata artifact '{m_dup_vol.group(0)}' (web-scraper citation export)", t))
 
-        # Web-scraper journal disambiguation tag like "Science (1979)." followed by actual year
-        m_disamb = re.search(r'\b(Science|Nature|Cell|Lancet)\s*\(\s*(19\d{2})\s*\)\.?\s+(?:19|20)\d{2}\b', t_no_doi)
+        # Web-scraper journal disambiguation tag like "Science (1979)." or "Cells (Basel)." or "Viruses (Basel)"
+        m_disamb = re.search(
+            r'\b([A-Z][A-Za-z.\s]{2,25}?)\s*\(\s*(19\d{2}|Basel|NY|N\.Y\.|Lond(?:on)?|Amst(?:erdam)?|Oxf(?:ord)?|Camb(?:ridge)?|Lausanne|Stuttg(?:art)?)\s*\)\.?(?=\s+(?:19|20)\d{2}\b|\s+\d{1,4}\s*[,;:(]|\s*,)',
+            t_no_doi,
+        )
         if m_disamb:
-            issues.append((n, loc, f"Database disambiguation tag '{m_disamb.group(1)} ({m_disamb.group(2)})' left in journal title", t))
+            issues.append((n, loc, f"Database disambiguation tag '{m_disamb.group(1).strip()} ({m_disamb.group(2)})' left in journal title", t))
 
         # Journal article formatted with book-chapter "in <Journal>, <Vol>, <Pages>" prefix
         m_in_j = re.search(
@@ -565,29 +615,43 @@ def audit_ref_formatting(refs, ref_ptags, body_text=""):
         if m_in_j:
             issues.append((n, loc, f"Journal article formatted with book-chapter 'in {m_in_j.group(1)}' prefix", t))
 
-        # ALL-CAPS article title detection (5+ consecutive ALL-CAPS words of >=4 letters)
-        m_caps = re.search(r'(?:\b[A-Z]{4,}\b[\s,:;-]+){4,}\b[A-Z]{4,}\b', t_no_doi)
-        if m_caps:
-            issues.append((n, loc, f"ALL-CAPS title capitalization '{m_caps.group(0)[:60]}...'", t))
+        # ALL-CAPS article title detection (allows short connector words and hyphenated uppercase words inside >=3-word uppercase title span)
+        for m_caps in re.finditer(r'(?:\(\s*(?:19|20)\d{2}[a-z]?\s*\)|(?:19|20)\d{2}[a-z]?\.)\s+([A-Z]{2,}(?:-[A-Z]{2,})*(?:[\s,:;\-–—/()]+(?:[A-Z]{1,3}|\d+|[A-Z]{2,}(?:-[A-Z]{2,})*)){2,})', t_no_doi):
+            span_words = re.findall(r'\b[A-Z]{3,}\b', m_caps.group(1))
+            if len(span_words) >= 3:
+                issues.append((n, loc, f"ALL-CAPS title capitalization '{m_caps.group(1)[:65]}...'", t))
+                break
+        else:
+            for m_caps in re.finditer(r'\b[A-Z]{3,}(?:[\s,:;\-–—/()]+(?:[A-Z]{1,3}|\d+|[A-Z]{4,})){4,}\b', t_no_doi):
+                span_words = re.findall(r'\b[A-Z]{4,}\b', m_caps.group(0))
+                if len(span_words) >= 4:
+                    issues.append((n, loc, f"ALL-CAPS title capitalization '{m_caps.group(0)[:65]}...'", t))
+                    break
 
-        # Taxonomic binomial title-case error (e.g. "Escherichia Coli", "Drosophila Melanogaster", "E. Coli")
+        # Taxonomic binomial title-case error (e.g. "Escherichia Coli", "Proteus Mirabilis", "E. Coli", "V. Alginolyticus")
         for m_bin in re.finditer(r'\b([A-Z][a-z]{3,})\s+([A-Z][a-z]{3,})\b', t_no_doi):
             g_w, sp_w = m_bin.group(1), m_bin.group(2)
-            # Skip author block before the first period or year
-            if m_bin.start() < 35:
+            if m_bin.start() < 30:
                 continue
-            if (g_w.lower(), sp_w.lower()) in full_binomials or (tax_genus_re.match(g_w) and (g_w[0].lower(), sp_w.lower()) in abbr_binomials):
-                issues.append((n, loc, f"Capitalized species epithet in taxonomic binomial '{g_w} {sp_w}' -> should be '{g_w} {sp_w.lower()}'", t))
+            sp_low = sp_w.lower()
+            if (
+                (g_w.lower(), sp_low) in full_binomials
+                or (tax_genus_re.match(g_w) and (g_w[0].lower(), sp_low) in abbr_binomials)
+                or (tax_genus_re.match(g_w) and tax_species_re.match(sp_low) and sp_low not in common_english_stop)
+            ):
+                issues.append((n, loc, f"Capitalized species epithet in taxonomic binomial '{g_w} {sp_w}' -> should be '{g_w} {sp_low}'", t))
         for m_abin in re.finditer(r'\b([A-Z])\.\s+([A-Z][a-z]{3,})\b', t_no_doi):
             g_init, sp_w = m_abin.group(1), m_abin.group(2)
             if (g_init.lower(), sp_w.lower()) in abbr_binomials:
                 issues.append((n, loc, f"Capitalized species epithet in abbreviated binomial '{g_init}. {sp_w}' -> should be '{g_init}. {sp_w.lower()}'", t))
 
-        # Preprint DOI (10.1101 = bioRxiv/medRxiv except CSHL Press journals; 10.21203 = Research Square)
-        is_cshl_journal = bool(re.search(r'10\.1101/(?:cshperspect|gr|gad|lm|sqb|coldspringharb|mcs|pdb)\b', t, re.I))
-        if (re.search(r'10\.1101/|10\.21203/', t) and not is_cshl_journal):
+        # Preprint DOI (10.1101 with numeric date/ID = bioRxiv/medRxiv; 10.64898; 10.21203 = Research Square)
+        is_preprint_doi = bool(
+            re.search(r'10\.1101/(?:20\d{2}\.\d{2}\.\d{2}\.\d+|\d{5,})\b|10\.64898/|10\.21203/', t, re.I)
+        )
+        if is_preprint_doi:
             if not re.search(r'\b(?:biorxiv|medrxiv|preprint|research\s*square|arxiv)\b', t, re.I):
-                issues.append((n, loc, "Preprint DOI (10.1101/... or 10.21203/...) cited under a non-preprint name without 'bioRxiv/medRxiv/preprint' label", t))
+                issues.append((n, loc, "Preprint DOI (10.1101/..., 10.64898/..., or 10.21203/...) cited under a non-preprint name without 'bioRxiv/medRxiv/preprint' label", t))
             else:
                 issues.append((n, loc, "Preprint citation (verify whether a peer-reviewed published version is now available)", t))
         # Retraction check
@@ -612,15 +676,77 @@ def audit_ref_formatting(refs, ref_ptags, body_text=""):
         if m_ed:
             issues.append((n, loc, f"Editorial placeholder / unpublished note '{m_ed.group(0)}' inside reference", t))
 
+        # Bare surname without author initials before (Year) in Author-Year reference (single or dual surname: "Sheetz (1998)" or "Howard & Clark (2002)")
+        s_clean_num = re.sub(r'^\s*(?:\[S?\d+\]|\(S?\d+\)|S?\d+[.)\t])\s*', '', t_no_doi).strip()
+        if re.match(r'^[A-Z][a-z\'\u2019\-]{2,}(?:\s+(?:&|and)\s+[A-Z][a-z\'\u2019\-]{2,})?\s*\(\s*(?:19|20)\d{2}[a-z]?\s*\)', s_clean_num):
+            issues.append((n, loc, "TRUNCATED / BARE AUTHOR: author block has bare surname(s) without initials before (Year)", t))
+
         # Missing volume or missing page numbers / article ID across citation styles:
+        has_missing_vol_or_page = False
         if re.search(r'\b\d{1,4}\s*,\s*\(\s*(?:19|20)\d{2}[a-z]?\s*\)', t_no_doi):
             issues.append((n, loc, "Missing page numbers / article ID between volume and (Year)", t))
+            has_missing_vol_or_page = True
+        elif re.search(r'\b(?:19|20)\d{2}[a-z]?\s*[;,.]\s*\d{1,4}(?:\s*\([^)]+\))?\s*:\s*\.?\s*$', t_no_doi):
+            issues.append((n, loc, "Truncated volume-only entry ending with dangling colon (missing page numbers / article ID)", t))
+            has_missing_vol_or_page = True
         elif re.search(r'\.\s+[A-Z][A-Za-z.\s&]{1,35}\s+\d{1,4}\s*\(\s*(?:19|20)\d{2}[a-z]?\s*\)\s*\.?\s*$', t_no_doi):
             issues.append((n, loc, "Missing page numbers / article ID between volume and (Year) (volume-only entry)", t))
+            has_missing_vol_or_page = True
         elif re.search(r'(?<!\d\s)\.\s+[A-Z][A-Za-z.\s]{1,30},\s+\d{1,5}\s*[\u2013\u2014-]\s*\d{1,5}\s*\(\s*(?:19|20)\d{2}[a-z]?\s*\)', t_no_doi):
             issues.append((n, loc, "Missing volume number before page range", t))
+            has_missing_vol_or_page = True
         elif re.search(r'\b(?:19|20)\d{2}[a-z]?\s*;\s*\d{1,4}(?:\s*\([^)]+\))?\s*\.?\s*$', t_no_doi):
             issues.append((n, loc, "Missing page numbers / article ID after volume in Vancouver-style reference", t))
+            has_missing_vol_or_page = True
+        elif re.search(r'\.\s+[A-Z][A-Za-z.\s]{2,35}\.\s+(?:19|20)\d{2}(?:\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:\s+\d{1,2})?)?\s*\.\s*$', t_no_doi):
+            issues.append((n, loc, "Truncated journal citation ending immediately after date (missing volume and page numbers / article ID)", t))
+            has_missing_vol_or_page = True
+        elif not entry_dois and re.search(r'\.\s+[A-Z][A-Za-z.\s&]{2,35}\s+\d{1,4}\s*\.?\s*$', t_no_doi) and not re.search(r'\b(?:19|20)\d{2}\s*\.?\s*$', t_no_doi):
+            issues.append((n, loc, "Truncated volume-only reference ending after journal volume number (missing page numbers / article ID)", t))
+            has_missing_vol_or_page = True
+        else:
+            # Check Author-(Year)-Title reference (where (Year) appears in the first 45% of the entry
+            # and is followed by at least 12 characters of title/venue text)
+            m_ay_body = re.match(r'^([^()]{3,180}?)\(\s*(?:19|20)\d{2}[a-z]?\s*\)\s*[.,:]?\s*(.{12,})$', s_clean_num)
+            if m_ay_body and len(m_ay_body.group(1)) < len(s_clean_num) * 0.45:
+                after_yr = m_ay_body.group(2).strip()
+                # Check if (Year) is followed directly by Journal Vol:Page with no article title
+                _vol_page_tail = re.compile(
+                    r'^[A-Z][A-Za-z0-9\s\.\&\-\']{1,45}?\s+\d{1,4}\s*:\s*(?:[A-Za-z]{0,8}\d[\w\-–—.]*)?\s*\.?$'
+                )
+                if _vol_page_tail.match(after_yr):
+                    issues.append((n, loc, "MISSING ARTICLE TITLE (year followed directly by journal/volume/pages)", t))
+                    has_missing_vol_or_page = True
+                else:
+                    has_vol_page_num = bool(
+                        re.search(
+                            r'\b\d{1,4}\s*[,:(]\s*(?:[A-Za-z]{0,8}\d[\w\-–—.]*)|\b\d{1,5}\s*[\u2013\u2014-]\s*\d{1,5}\b|\bpp?\.\s*\d|\be\d{4,}\b|\b(?:biorxiv|medrxiv|arxiv|preprint|press|publisher|edition|ed\.|university|isbn|thesis|dissertation|patent|http)\b',
+                            after_yr,
+                            re.I,
+                        )
+                    )
+                    if not has_vol_page_num and not entry_dois:
+                        issues.append((n, loc, "TRUNCATED / MISSING JOURNAL, VOLUME & PAGES: reference has Author (Year) and title but no journal volume, page range, article ID, or DOI", t))
+                        has_missing_vol_or_page = True
+
+        # Cross-check against embedded CSL-JSON if available (by DOI first, then by normalized title)
+        if not has_missing_vol_or_page and (csl_by_doi or csl_by_title):
+            csl_match = None
+            if entry_dois and entry_dois[0] in csl_by_doi:
+                csl_match = csl_by_doi[entry_dois[0]]
+            elif csl_by_title:
+                norm_t = re.sub(r'[^a-z0-9]+', ' ', t_no_doi.lower())
+                for c_title_key, c_item in csl_by_title.items():
+                    if len(c_title_key) >= 20 and c_title_key in norm_t:
+                        csl_match = c_item
+                        break
+            if csl_match and str(csl_match.get("type", "")).startswith("article"):
+                csl_page = str(csl_match.get("page") or csl_match.get("article-number") or "").strip()
+                csl_vol = str(csl_match.get("volume") or "").strip()
+                if csl_page and csl_vol:
+                    first_page = re.split(r"[\u2013\u2014\-,\s]+", csl_page)[0]
+                    if first_page and first_page not in t_no_doi:
+                        issues.append((n, loc, f"Missing page numbers / article ID '{csl_page}' in rendered reference (present in embedded CSL-JSON for Vol {csl_vol})", t))
 
     return issues
 
@@ -849,14 +975,24 @@ def main():
         paren_matches = [m.group(0) for m in paren_only_pat.finditer(re.sub(r'\[\[IMAGE:[^\]]+\]\]', ' ', body_text)) if _parse_num_expr(m.group(1), max_ref, allow_s_prefix=has_s_prefix)]
         brack_matches = [m.group(0) for m in brack_only_pat.finditer(re.sub(r'\[\[IMAGE:[^\]]+\]\]', ' ', body_text)) if _parse_num_expr(m.group(1), max_ref, allow_s_prefix=has_s_prefix)]
 
-        paren_cites = extract_numeric_callouts(body_text, max_ref, allow_superscript=False, allow_s_prefix=has_s_prefix)
+        # Exclude front-matter author/affiliation lines (lines 1..12 before Abstract/Introduction containing affiliations/emails)
+        body_for_callouts_lines = []
+        affil_cue_re = re.compile(r'@|\b(?:university|department|institute|laboratory|hospital|faculty|school\s+of|center\s+for|centre\s+for|correspondence)\b', re.I)
+        for idx_ln, line in enumerate(non_ref_lines, 1):
+            _, clean_l = strip_ptag(line)
+            if idx_ln <= 12 and affil_cue_re.search(clean_l):
+                continue
+            body_for_callouts_lines.append((idx_ln, line))
+        body_text_for_cites = "\n".join(l for _, l in body_for_callouts_lines)
+
+        paren_cites = extract_numeric_callouts(body_text_for_cites, max_ref, allow_superscript=False, allow_s_prefix=has_s_prefix)
         use_sup = (len(paren_cites) < len(refs) * 0.5 and not has_s_prefix) or style_arg == 'superscript'
-        cites = extract_numeric_callouts(body_text, max_ref, allow_superscript=use_sup, recurring_tokens=recurring_tokens, allow_s_prefix=has_s_prefix)
+        cites = extract_numeric_callouts(body_text_for_cites, max_ref, allow_superscript=use_sup, recurring_tokens=recurring_tokens, allow_s_prefix=has_s_prefix)
         if docx_path and not has_s_prefix:
             cites.update(extract_docx_superscript_cites(docx_path, max_ref))
 
         # Map each reference number to the exact paragraphs [P#] where it is cited
-        for idx_ln, line in enumerate(non_ref_lines, 1):
+        for idx_ln, line in body_for_callouts_lines:
             ptag, clean = strip_ptag(line)
             if not clean.strip():
                 continue
@@ -915,7 +1051,20 @@ def main():
         print("  None detected.")
 
     print(f"\n== 3. REFERENCE FORMATTING & METADATA ANOMALIES ==")
-    fmt_issues = audit_ref_formatting(refs, ref_ptags, body_text=body_text)
+    raw_csl_items = []
+    csl_extra_texts = []
+    csl_sibling = os.path.join(os.path.dirname(os.path.abspath(path)), "extracted_refs.csl.json")
+    if os.path.isfile(csl_sibling):
+        try:
+            import json as _json
+            raw_csl_items = _json.load(open(csl_sibling, encoding="utf-8", errors="replace"))
+            if isinstance(raw_csl_items, list):
+                for ci in raw_csl_items:
+                    if isinstance(ci, dict):
+                        csl_extra_texts.append(str(ci.get("title") or "") + " " + str(ci.get("abstract") or ""))
+        except Exception:
+            raw_csl_items = []
+    fmt_issues = audit_ref_formatting(refs, ref_ptags, body_text=body_text, extra_binomial_texts=csl_extra_texts, csl_items=raw_csl_items)
     # Also check software/tool version strings between body text and references (e.g. ToolX v1.8.7 in text vs v1.8.5 in ref)
     ver_pat = re.compile(r'\b([A-Z][A-Za-z0-9_-]{2,})\s+\(?(?:v\.?|version\s+)(\d+\.\d+(?:\.\d+)?)\)?', re.I)
     body_vers = {}

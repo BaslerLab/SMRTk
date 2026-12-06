@@ -15,7 +15,7 @@ Profiles can be addressed from:
 # --- ROLE ASSIGNMENTS ---
 # Quick Profile Index Reference (see LLM_PROFILES below):
 #   [0] Default Model (WSL2 Host)    | [1] Default Model (Podman Container)
-#   [2] Qwen 3.6 35B vLLM (Host)     | [3] Qwen 3.6 35B vLLM (Container)
+#   [2] Qwen 4 35B vLLM (Host)     | [3] Qwen 4 35B vLLM (Container)
 #   [4] Qwen 3.8 Flash Next (Host)   | [5] Qwen 3.8 Flash Next (Container)
 #   [6] Qwen 3.6 35B test (Container)
 #   [7] Gemini 3.8 Flash (Host)      | [8] Gemini 3.8 Flash (Container)
@@ -59,11 +59,25 @@ AUXILIARY_ENDPOINTS = {
 # --- DECIDER (DECISION MODEL) CONFIGURATION ---
 # Dedicated endpoint for non-autoregressive decision models (e.g. clef-flash) via Ollama /v1/systemone
 DECIDER_CONFIG = {
-    "name": "Clef Flash 9B", #"Clef 27B"
+    "name": "Decision 3.0 - 4B", #"Clef Flash 9B", #"Clef 27B"
     "base_url": "http://host.containers.internal:64165",  # Ollama base endpoint
-    "model": "clef-flash:9b", #"clef:27b"
+    "model": "d3:4b", #"clef-flash:9b", #"clef:27b"
     "timeout": 60.0,
 }
+
+# --- HOST PORT WHITELIST (CONTAINER -> HOST / WINDOWS 11) ---
+# Explicit list of host/Windows 11 ports reachable from inside the Podman sandbox
+# via 'host.containers.internal' (or 'localhost' / '127.0.0.1' in REST/LLM tools).
+# smrtk.py automatically bridges these whitelisted ports from the container gateway IP
+# (e.g. 10.255.255.254) to 127.0.0.1 on the WSL2 host so Windows 11 SSH tunnels and
+# localhost services work seamlessly while keeping all other host ports (like ChimeraX 21049) isolated.
+# Add or remove port numbers here manually as needed.
+WHITELISTED_HOST_PORTS = [
+    4000,   # Host LiteLLM zero-trust proxy
+    64165,  # Ollama / Decider (d3:4b) / Embeddings (qwen3-embedding) SSH tunnel
+    64100,  # Remote vLLM SSH tunnel
+    3000,   # Local web service / OpenWebUI SSH tunnel
+]
 
 
 # --- LLM PARAMETERS ---
@@ -100,12 +114,12 @@ LLM_PROFILES = [
             },
         },
     },
-    # [2] Local Model - vLLM - from WSL2
+    # [2] Local Model - vLLM - from WSL2  Qwen/Qwen4-35B-A3B-FP8
     {
-        "name": "Qwen3.6 35B-A3B - vLLM",
+        "name": "Qwen4 35B-A3B - vLLM",
         "base_url": "http://localhost:4000/v1",
         "api_key": "sk-sandbox-fake-key",
-        "model": "Qwen/Qwen3.6-35B-A3B-FP8",
+        "model": "Qwen/Qwen4-35B-A3B-FP8",
         "api_params": {
             "temperature": 1.0,
             "top_p": 0.95,
@@ -125,10 +139,10 @@ LLM_PROFILES = [
     },
     # [3] Local Model - vLLM - from Podman
     {
-        "name": "Qwen3.6 35B-A3B - vLLM",
+        "name": "Qwen4 35B-A3B - vLLM",
         "base_url": "http://host.containers.internal:4000/v1",
         "api_key": "sk-sandbox-fake-key",
-        "model": "Qwen/Qwen3.6-35B-A3B-FP8",
+        "model": "Qwen/Qwen4-35B-A3B-FP8",
         "api_params": {
             "temperature": 1.0,
             "top_p": 0.95,
@@ -155,7 +169,7 @@ LLM_PROFILES = [
         "api_params": {
             "temperature": 1.0, # 1.0 for thinking, 0.7 non-reasoning
             "top_p": 0.95, # 0.95 for thinking, 0.8 non-reasoning
-            "reasoning_effort": "low",
+            "reasoning_effort": "medium",
             "max_tokens": 65536,
             "presence_penalty": 0.0, # 0.0 for thinking, 1.5 non-reasoning
             "timeout": 600.0,
@@ -177,7 +191,7 @@ LLM_PROFILES = [
         "api_params": {
             "temperature": 1.0, # 1.0 for thinking, 0.7 non-reasoning
             "top_p": 0.95, # 0.95 for thinking, 0.8 non-reasoning
-            "reasoning_effort": "low",
+            "reasoning_effort": "medium",
             "max_tokens": 65536,
             "presence_penalty": 0.0, # 0.0 for thinking, 1.5 non-reasoning
             "timeout": 600.0,

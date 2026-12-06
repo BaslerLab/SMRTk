@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SMRTk — Complete Development History & Architectural Evolution (v1 → v42.3)</title>
+  <title>SMRTk — Complete Development History &amp; Architectural Evolution (v1 &rarr; v49.0)</title>
   <style>
     :root {
       --bg-primary: #0b0f19;
@@ -593,7 +593,7 @@
       <div class="brand-logo">SM</div>
       <div class="brand-title">
         <h1>SMRTk — Development History &amp; Architecture</h1>
-        <p>Sandboxed Multi-Agent Research Toolkit (Pre-Research Edition &rarr; v42.3)</p>
+        <p>Sandboxed Multi-Agent Research Toolkit (Pre-Research Edition &rarr; v49.0)</p>
       </div>
     </div>
     <div class="controls">
@@ -626,6 +626,11 @@
         <li><a href="#step-12" class="nav-link"><span class="nav-badge">v33–v34.9</span> 12. Decider, Host MCP &amp; ChimeraX</a></li>
         <li><a href="#step-13" class="nav-link"><span class="nav-badge">v35–v38.1</span> 13. REST, Multimodal &amp; Waves</a></li>
         <li><a href="#step-14" class="nav-link"><span class="nav-badge">v39–v42.3</span> 14. SMRTk, Skills Lib &amp; Async Jobs</a></li>
+        <li><a href="#step-15" class="nav-link"><span class="nav-badge">v43.0</span> 15. MCP Security &amp; Annotations</a></li>
+        <li><a href="#step-16" class="nav-link"><span class="nav-badge">v46.0</span> 16. Deep Audit Hardening</a></li>
+        <li><a href="#step-17" class="nav-link"><span class="nav-badge">v47.0</span> 17. Blind Audit Hardening</a></li>
+        <li><a href="#step-18" class="nav-link"><span class="nav-badge">v48.0</span> 18. FD I/O, Playwright &amp; Env Sync</a></li>
+        <li><a href="#step-19" class="nav-link"><span class="nav-badge">v49.0</span> 19. Cold-Start Audits &amp; 100 Tests</a></li>
         <li><a href="#reference" class="nav-link"><span class="nav-badge">Reference</span> Full System Inventory</a></li>
       </ul>
     </aside>
@@ -637,7 +642,7 @@
       <section id="overview" class="hero">
         <h2>From a Simple Sandboxed Chat Harness to an Autonomous Multi-Agent Research Platform</h2>
         <p>
-          Originally created as <em>AI-Forge-Sandbox</em> (the <strong>Pre-Research Edition</strong>) and subsequently expanded into <em>AI-Forge: Research Edition</em> and <strong>SMRTk (Sandboxed Multi-Agent Research Toolkit)</strong> across <strong>42 major and minor architectural steps</strong>. This document traces every core architectural addition alongside the smaller engineering tweaks, bug fixes, security hardenings, and prompt refinements—and explains what each step enabled.
+          Originally created as <em>AI-Forge-Sandbox</em> (the <strong>Pre-Research Edition</strong>) and subsequently expanded into <em>AI-Forge: Research Edition</em> and <strong>SMRTk (Sandboxed Multi-Agent Research Toolkit)</strong> across <strong>49 major and minor architectural steps</strong>. This document traces every core architectural addition alongside the smaller engineering tweaks, bug fixes, security hardenings, and prompt refinements—and explains what each step enabled.
         </p>
 
         <div class="stats-grid">
@@ -646,8 +651,8 @@
             <div class="stat-label">Specialized Agent Roles</div>
           </div>
           <div class="stat-card">
-            <div class="stat-value">6 &rarr; 22+</div>
-            <div class="stat-label">Sandbox &amp; Meta Tools</div>
+            <div class="stat-value">6 &rarr; 23+</div>
+            <div class="stat-label">Annotated MCP &amp; Meta Tools</div>
           </div>
           <div class="stat-card">
             <div class="stat-value">5 Languages</div>
@@ -658,7 +663,7 @@
             <div class="stat-label">Parallel Tool Execution + 18 Async Jobs</div>
           </div>
           <div class="stat-card">
-            <div class="stat-value">6 Layers</div>
+            <div class="stat-value">7 Layers</div>
             <div class="stat-label">Defense-in-Depth Sandbox Isolation</div>
           </div>
         </div>
@@ -670,7 +675,7 @@
                 <th>Capability</th>
                 <th>Pre-Research Edition (<code>AI-Forge-Sandbox</code>)</th>
                 <th>Initial Research Edition (Step 1 / v1)</th>
-                <th>Current SMRTk Architecture (Step 14 / v42.3)</th>
+                <th>Current SMRTk Architecture (Step 19 / v49.0)</th>
               </tr>
             </thead>
             <tbody>
@@ -708,7 +713,7 @@
                 <td><strong>Security &amp; Hardware</strong></td>
                 <td>Air-gapped WSL2 + Rootless Podman + LiteLLM API key proxy</td>
                 <td>Added NVIDIA GPU passthrough + 50% VRAM cap + system prompt re-injection</td>
-                <td>C-level SQLite authorizer, SSRF DNS/IP firewall + Playwright route interception, bash <code>rm</code>/<code>unlink</code> overrides, 40% file-shrink guard, read-only layers, ChimeraX firewall</td>
+                <td>Host-isolated MCP state, anti-override MCP gates, spec-compliant MCP tool annotations, fail-closed serialized <code>llm_config.py</code> mount, root-locked container runtime, C-level SQLite authorizer + extension lockdown, full DNS/IPv4-mapped/redirect SSRF firewall, host symlink containment, bash <code>rm</code>/<code>unlink</code>/<code>shred</code> overrides, hardened ChimeraX firewall</td>
               </tr>
             </tbody>
           </table>
@@ -1414,7 +1419,7 @@
             <div class="milestone-card">
               <div class="milestone-title">Asynchronous Background Jobs &amp; Sub-Agent Delegation (<code>execute_bash(background=True)</code>, <code>delegate_task</code>, <code>manage_jobs</code>, <code>/jobs</code>) (v42 – v42.3)</div>
               <div class="milestone-desc">
-                Enabled up to <strong>9 concurrent background bash jobs</strong> (up to 10h timeout) and <strong>9 concurrent background sub-agent tasks</strong> via <code>delegate_task(agent_role="analyst"|"adviser"|"coder"|"auxiliary", background=True)</code>, managed via <code>manage_jobs(action="list"|"status"|"wait"|"kill")</code> and <code>/jobs</code>, with non-interleaved turn-boundary harvesting (<code>harvest_background_jobs</code>) and organized <code>/state</code> subdirectories (<code>reports/</code>, <code>failures/</code>, <code>jobs/</code>, <code>rest_calls/</code>).
+                Enabled up to <strong>9 concurrent background bash jobs</strong> (up to 10h timeout) and <strong>9 concurrent background sub-agent tasks</strong> via <code>delegate_task(agent="analyst"|"adviser"|"coder"|"auxiliary", background=True)</code>, managed via <code>manage_jobs(action="list"|"status"|"wait"|"kill")</code> and <code>/jobs</code>, with non-interleaved turn-boundary harvesting (<code>harvest_background_jobs</code>) and organized <code>/state</code> subdirectories (<code>reports/</code>, <code>failures/</code>, <code>jobs/</code>, <code>rest_calls/</code>).
                 <div class="enabled-box"><strong>What it enabled:</strong> The Brain can launch long simulations or fan out parallel sub-agent analyses in the background while continuing to work or interact with the user.</div>
               </div>
             </div>
@@ -1430,12 +1435,235 @@
         </div>
       </section>
 
+      <!-- STEP 15 -->
+      <section id="step-15" class="step-section" data-tags="security tools">
+        <div class="step-header">
+          <div class="step-title-group">
+            <div class="step-badges">
+              <span class="version-pill">v43.0</span>
+              <span class="step-number">Step 15</span>
+              <span class="tag tag-security">MCP Audit Hardening</span>
+              <span class="tag tag-tools">30 Annotated MCP Tools</span>
+              <span class="tag tag-security">SSRF &amp; ChimeraX Tightening</span>
+            </div>
+            <h3 class="step-title">External MCP Security Audit Hardening, Industry-Standard Tool Annotations, Host-Isolated MCP State &amp; SSRF/ChimeraX Tightening</h3>
+          </div>
+        </div>
+        <div class="step-body">
+          <div class="subsection-heading">🚀 Main Architectural Milestones</div>
+          <div class="milestone-list">
+            <div class="milestone-card">
+              <div class="milestone-title">Industry-Standard MCP Tool Safety Annotations Across All 30 Tools (<code>sandbox_tools.py</code>, <code>chimerax_mcp_server.py</code>, <code>mock_mcp_server.py</code>) (v43.0)</div>
+              <div class="milestone-desc">
+                Added explicit Model Context Protocol specification <code>annotations</code> (<code>title</code>, <code>readOnlyHint</code>, <code>destructiveHint</code>, <code>idempotentHint</code>, <code>openWorldHint</code>) to every <code>@mcp.tool()</code> definition across all three MCP server modules (23 tools in <code>sandbox_tools.py</code>, 5 in <code>chimerax_mcp_server.py</code>, and 2 in <code>mock_mcp_server.py</code>).
+                <div class="enabled-box"><strong>What it enabled:</strong> Eliminated the MCP specification's worst-case unannotated fallback defaults (<code>destructiveHint=True, openWorldHint=True</code>) that caused external MCP security scanners to grade unannotated servers as unsafe, while giving MCP clients accurate safety metadata.</div>
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Host-Isolated MCP Session State &amp; Resume Confirmation Gate (<code>smrtk.py</code>) (v43.0)</div>
+              <div class="milestone-desc">
+                Moved <code>active_mcp_servers.json</code> out of the container-writable <code>/app/workspace/state/</code> mount into a host-only directory (<code>./sessions/.host_state/&lt;Session_ID&gt;_active_mcp_servers.json</code>) and added interactive <code>[y/N]</code> user confirmation when reconnecting dynamic or confirmation-gated MCP servers on session resume.
+                <div class="enabled-box"><strong>What it enabled:</strong> Closed a cross-session sandbox escape vector where untrusted code inside the container could modify <code>active_mcp_servers.json</code> to plant a malicious host <code>stdio</code> command on session restart.</div>
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Explicit Host-Port Whitelist (<code>WHITELISTED_HOST_PORTS</code>), WSL2 Gateway Bridge, Redirect SSRF Protection &amp; Tightened ChimeraX Firewall (v43.0)</div>
+              <div class="milestone-desc">
+                <ul>
+                  <li><strong>Explicit Host-Port Whitelist &amp; Two-Stage Ephemeral WSL2 Gateway Bridge (<code>llm_config.py</code>, <code>smrtk.py</code>, <code>sandbox_tools.py</code>):</strong> Added <code>WHITELISTED_HOST_PORTS = [4000, 64165, 64100, 3000]</code> in <code>llm_config.py</code> and a two-stage <code>asyncio</code> TCP forwarder across <code>smrtk.py</code> (<code>_start_whitelisted_host_port_bridges</code>, binding ephemeral ports on <code>10.255.255.254:&lt;ephemeral_port&gt;</code> &rarr; <code>127.0.0.1:&lt;target_port&gt;</code> to avoid WSL2 kernel <code>inet_bind</code> <code>EADDRINUSE</code> conflicts when Windows 11 processes like <code>ssh.exe</code> hold <code>&lt;target_port&gt;</code>) and <code>sandbox_tools.py</code> (<code>_start_container_localhost_bridges</code>, binding <code>127.0.0.1:&lt;target_port&gt;</code> and <code>::1:&lt;target_port&gt;</code> inside the container for both <code>localhost</code> and <code>host.containers.internal</code>)—bridging Podman containers (<code>slirp4netns:allow_host_loopback=false</code>) to Windows 11 SSH tunnels while keeping non-whitelisted host ports (such as ChimeraX <code>21049</code>) isolated.</li>
+                  <li><strong>Outbound SSRF &amp; Port Firewall (<code>validate_outbound_endpoint</code>):</strong> Enforced <code>http</code>/<code>https</code> schemes, blocked link-local/cloud metadata (<code>169.254.169.254</code>), enforced <code>WHITELISTED_HOST_PORTS</code> on all host-targeted calls alongside <code>BLOCKED_HOST_PORTS</code> (<code>21, 22, 23, 25, 111, 135, 137–139, 445, 2049, 2375, 2376, 3389, 5985, 5986, 21049</code>) across both <code>execute_rest_call</code> and <code>query_auxiliary_llm</code>, and added an <code>httpx</code> response event hook validating every HTTP <code>3xx</code> redirect hop against external-to-internal SSRF rebinding.</li>
+                  <li><strong>Hardened ChimeraX Bridge (<code>chimerax_mcp_server.py</code>):</strong> Removed raw <code>save</code> from <code>SAFE_CHIMERAX_VERBS</code> (routing all renders through sandboxed <code>cx_save_image</code> with <code>64..8192</code> dimension clamping), blocked ChimeraX command/session formats (<code>.cxc</code>, <code>.chimerax</code>, <code>.cxs</code>, <code>.defattr</code>, <code>.bld</code>) and remote URLs in <code>open</code>/<code>cx_open_structure</code>, and stripped all leading atom-specifier tokens (<code>#</code>, <code>/</code>, <code>:</code>, <code>@</code>) during verb validation.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          <div class="subsection-heading tweaks-heading">🔧 Little Tweaks, Bug Fixes &amp; Refinements</div>
+          <div class="tweaks-container">
+            <ul class="tweaks-list">
+              <li><strong>Default Localhost (<code>127.0.0.1</code>) Binding on Host SSE Servers:</strong> Changed default <code>--host</code> on <code>chimerax_mcp_server.py</code> and <code>mock_mcp_server.py</code> from <code>0.0.0.0</code> to <code>127.0.0.1</code> so SSE bridges are not exposed on LAN/Wi-Fi interfaces by default.</li>
+              <li><strong>AST-Sanitized <code>llm_config.py</code> Container Mount (<code>_prepare_sanitized_llm_config</code>):</strong> Preserved read-only <code>/app/*.py</code> mounts (<code>:ro,Z,nosuid,nodev</code>) for self-auditing while mounting an AST-sanitized copy of <code>llm_config.py</code> that masks any non-placeholder local API keys.</li>
+              <li><strong>Symlink Containment (<code>os.path.realpath</code>) Across Workspace Tools:</strong> Upgraded <code>query_sqlite_db</code>, <code>batch_generate_embeddings</code>, <code>read_memory</code>, and <code>execute_rest_call</code> (<code>response_filepath</code>) from <code>os.path.abspath</code> to <code>os.path.realpath</code> + <code>os.path.commonpath</code> to prevent workspace symlink escapes.</li>
+              <li><strong>Multi-Question Schema Normalization in <code>fast_decision</code>:</strong> Extended <code>fast_decision</code> so <code>custom_questions</code> entries automatically normalize <code>"boolean"</code>/<code>"bool"</code> &rarr; <code>"noul"</code>, <code>"options"</code>/<code>"levels"</code> &rarr; <code>"criteria"</code>, and option lists into the exact wire format required by <code>/v1/systemone</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 16 -->
+      <section id="step-16" class="step-section" data-tags="security tools agents">
+        <div class="step-header">
+          <div class="step-title-group">
+            <div class="step-badges">
+              <span class="version-pill">v46.0</span>
+              <span class="step-number">Step 16</span>
+              <span class="tag tag-security">Deep Security Hardening</span>
+              <span class="tag tag-security">Host Symlink Containment</span>
+              <span class="tag tag-tools">Concurrency &amp; Tool Fixes</span>
+            </div>
+            <h3 class="step-title">Deep Security Audit Hardening, Host Symlink Containment, Full SSRF/SQLite/ChimeraX Lockdown &amp; Two-Stage Host Bridge</h3>
+          </div>
+        </div>
+        <div class="step-body">
+          <div class="subsection-heading">🚀 Main Architectural Milestones</div>
+          <div class="milestone-list">
+            <div class="milestone-card">
+              <div class="milestone-title">Host-Side Symlink Containment &amp; Arbitrary File-Read Closure (<code>smrtk.py</code>, <code>config.py</code>) (v46.0)</div>
+              <div class="milestone-desc">
+                Closed container-to-host file read/write symlink vectors across <code>_container_to_host_path</code>, <code>harvest_background_jobs</code>, <code>LOG_FILE</code>, <code>save_history</code>, <code>compact_historical_tool_outputs</code>, <code>last_run_summary.json</code>, and <code>config.py</code> state helpers (<code>_assert_safe_session_path</code>, <code>_safe_state_path</code>, <code>_acquire_state_lock</code>, PID/thread-unique atomic JSON writes). Blocked symlinks anywhere inside exported skill trees in <code>save_session_skill_to_host</code> and gated <code>manage_skills(action="save")</code> behind <code>[y/N]</code> confirmation (denied in <code>-x</code> mode).
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Fail-Closed <code>llm_config.py</code> Serializer &amp; <code>manage_external_mcp</code> Anti-Override Gate (<code>smrtk.py</code>) (v46.0)</div>
+              <div class="milestone-desc">
+                Replaced the depth-limited regex in <code>_prepare_sanitized_llm_config</code> with deep-copied Python data serialization (<code>pprint</code>) that redacts non-placeholder <code>api_key</code> and <code>default_api_key</code> fields across all nesting depths and providers, failing closed on error. Blocked URL overrides on pre-configured MCP server IDs in <code>manage_external_mcp</code>, added session-resume tamper detection (<code>config_tampered</code>), and replaced naive <code>"host"</code> substring replacement with parsed hostname resolution (<code>_resolve_mcp_url_aliases</code>).
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Full DNS/Numeric-IP SSRF, SQLite Extension &amp; ChimeraX Lockdown (<code>sandbox_tools.py</code>, <code>chimerax_mcp_server.py</code>, <code>Containerfile</code>, <code>setup_wsl2.sh</code>) (v46.0)</div>
+              <div class="milestone-desc">
+                <ul>
+                  <li><strong>SSRF &amp; Host Bridge Hardening:</strong> Upgraded <code>validate_outbound_endpoint</code> and <code>is_safe_web_url</code> with trailing-dot normalization, <code>socket.getaddrinfo</code> resolution, IPv4-mapped IPv6 unwrapping (<code>::ffff:127.0.0.1</code>), numeric IP blocking (<code>127.1</code>, decimal/hex/octal), and non-global/CGNAT rejection; wired <code>_make_redirect_hook</code> into <code>query_auxiliary_llm</code> and <code>delegate_task</code> with deterministic client closing; validated remote URLs in <code>build_multimodal_content</code>; filtered all Playwright subrequests in <code>fetch_webpage</code>; and capped two-stage bridges at 64 concurrent connections with 1800s idle timeouts.</li>
+                  <li><strong>SQLite &amp; ChimeraX Lockdown:</strong> Connected <code>query_sqlite_db</code> and <code>batch_generate_embeddings</code> strictly via <code>resolved_db</code> and disabled extensions immediately via <code>enable_load_extension(False)</code>; tightened <code>chimerax_mcp_server.py</code> (<code>validate_structure_specifier</code>) with <code>shlex.split</code> single-token checks, UNC path blocking, <code>alias</code>/<code>perframe</code> keyword blocking, and strict <code>my_host_input</code> realpath confinement.</li>
+                  <li><strong>Infrastructure &amp; Repo Readiness:</strong> Bound LiteLLM to <code>127.0.0.1</code> in <code>setup_wsl2.sh</code> and SubAgent setup docs, eliminated shell <code>eval</code> hazards in <code>setup_wsl2.sh</code>, digest-pinned the <code>Containerfile</code> base image with <code>root:root</code> read-only <code>/app/.pixi</code> locking, added an MIT <code>LICENSE</code>, and updated outdated tool references in <code>tests.tsv</code>.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          <div class="subsection-heading tweaks-heading">🔧 Little Tweaks, Bug Fixes &amp; Refinements</div>
+          <div class="tweaks-container">
+            <ul class="tweaks-list">
+              <li><strong><code>fast_decision</code> Normalization Polish:</strong> Popped <code>decision_type</code>, defaulted per-question <code>instructions</code>, sorted numeric dict keys numerically, capped <code>image_filepaths</code> at 10 MB, and rejected empty schemas.</li>
+              <li><strong>REST, Bash, Coder &amp; Analyst Reliability Fixes:</strong> Fixed <code>execute_rest_call</code> upload handle leaks and <code>reasoning_tokens</code> dict lookup; fixed <code>execute_bash</code> <code>timeout_seconds: Optional[int]</code>, foreground 1..600s clamp, <code>shred</code> bash interceptor, and global <code>git</code> flag skipping; added timeouts and prior-code restoration in <code>create_tool</code>; offloaded <code>analyze_files</code> media/PDF subprocesses to <code>asyncio.to_thread</code> with <code>uuid</code> tempfiles; locked <code>store_memory</code> with <code>_WORKSPACE_STATE_LOCK</code>; updated MCP annotations across 7 tools; bounded CLI profile indices; and separated registry readers/writers in <code>_can_join_wave</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 17 -->
+      <section id="step-17" class="step-section" data-tags="security tools agents">
+        <div class="step-header">
+          <div class="step-title-group">
+            <div class="step-badges">
+              <span class="version-pill">v47.0</span>
+              <span class="step-number">Step 17</span>
+              <span class="tag tag-security">Blind Audit Hardening</span>
+              <span class="tag tag-security">DNS Pinning &amp; Peer Filtering</span>
+              <span class="tag tag-tools">Installer &amp; Concurrency Fixes</span>
+            </div>
+            <h3 class="step-title">Blind Audit Hardening — Staged <code>O_NOFOLLOW</code> Skill Mounting, <code>PYTHONPATH</code> Isolation, <code>httpx</code> DNS Pinning, Bridge Peer Filtering &amp; Installer Hygiene</h3>
+          </div>
+        </div>
+        <div class="step-body">
+          <div class="subsection-heading">🚀 Main Architectural Milestones</div>
+          <div class="milestone-list">
+            <div class="milestone-card">
+              <div class="milestone-title">Staged <code>O_NOFOLLOW</code> Skill Mounting, FIFO Defense &amp; <code>PYTHONPATH</code> Isolation (<code>smrtk.py</code>, <code>config.py</code>, SubAgent Wrappers) (v47.0)</div>
+              <div class="milestone-desc">
+                Replaced <code>shutil.copytree(..., dirs_exist_ok=True)</code> with staged <code>O_NOFOLLOW | O_EXCL</code> copies (<code>_safe_copy_tree_staged</code>) and non-following directory cleanup (<code>_safe_rmtree_no_follow</code>), launched <code>sandbox_tools.py</code> strictly with <code>PYTHONPATH=/app</code> (no writable <code>custom_packages</code>), validated session subdirectories prior to <code>os.makedirs</code> on resume, enforced <code>O_NOFOLLOW | O_NONBLOCK</code> + <code>S_ISREG</code> reads with bounded tails, broadened <code>_redact_sensitive_keys</code> to match tokens/secrets/auth headers, and replaced <code>cp -a</code> in <code>smrtk-agent</code> setup guides with regular-file copying.
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Host Bridge Peer Filtering, Full <code>stdio</code> Prompting &amp; ChimeraX Firewall Tightening (<code>smrtk.py</code>, <code>chimerax_mcp_server.py</code>) (v47.0)</div>
+              <div class="milestone-desc">
+                Added source peer-IP filtering to the host TCP forwarder, full <code>stdio</code> command/args/env confirmation formatting (<code>_format_mcp_target_summary</code>), prefix override blocking and tool-collision prevention in <code>connect_external_mcp</code>, control/Unicode line-separator rejection and Windows UNC translation in <code>chimerax_mcp_server.py</code>, and dangling-symlink <code>O_NOFOLLOW</code> + UUID temp naming in <code>save_image</code>.
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title"><code>httpx</code> DNS Pinning, Confluence Origin Guard, Tool Concurrency &amp; <code>setup_wsl2.sh</code> Fixes (<code>sandbox_tools.py</code>, <code>confluence_wiki.py</code>, <code>setup_wsl2.sh</code>) (v47.0)</div>
+              <div class="milestone-desc">
+                Added <code>_SSRFSafeNetworkBackend</code> DNS-rebinding TOCTOU defense for <code>httpx</code>, wired <code>_playwright_ssrf_route_handler</code> into <code>search_web</code>, locked <code>confluence_wiki.py</code> to same-origin PAT requests and scoped <code>raw-get</code> listings, fixed C++ link validation, <code>archive/</code> directory creation, parallel <code>edit_code</code> tempfiles, async chunked <code>batch_generate_embeddings</code> DB locking, and <code>compact_context</code> microsecond filenames, and fixed <code>setup_wsl2.sh</code> (<code>-y</code> handoff, masked secrets into <code>0600</code> <code>~/.smrtk_llm.env</code>, deduplicated YAML aliases, safe <code>json.dumps</code> replacement, and <code>--locked</code> self-test).
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 18 -->
+      <section id="step-18" class="step-section" data-tags="security tools agents">
+        <div class="step-header">
+          <div class="step-title-group">
+            <div class="step-badges">
+              <span class="version-pill">v48.0</span>
+              <span class="step-number">Step 18</span>
+              <span class="tag tag-security">FD-Level Host I/O</span>
+              <span class="tag tag-security">Playwright SSRF Pinning</span>
+              <span class="tag tag-tools">Runtime &amp; Wrapper Sync</span>
+            </div>
+            <h3 class="step-title">Full Host <code>fd</code>-Level Session I/O, Playwright <code>route.fulfill</code> SSRF Pinning, <code>PYTHONNOUSERSITE=1</code> &amp; Wrapper Env Sync</h3>
+          </div>
+        </div>
+        <div class="step-body">
+          <div class="subsection-heading">🚀 Main Architectural Milestones</div>
+          <div class="milestone-list">
+            <div class="milestone-card">
+              <div class="milestone-title">Complete Host <code>fd</code>-Level Session I/O &amp; <code>dir_fd</code> Directory Cleanup (<code>smrtk.py</code>, <code>config.py</code>) (v48.0)</div>
+              <div class="milestone-desc">
+                Routed all remaining host <code>SESSION_DIR</code> reads, atomic writes (<code>_safe_atomic_write_session_text</code>), and log appends (<code>_safe_append_session_text</code> with <code>O_NONBLOCK</code> + <code>S_ISREG</code>) through fd-safe helpers; upgraded <code>_safe_rmtree_no_follow</code> to <code>dir_fd</code>-safe <code>shutil.rmtree</code> (<code>avoids_symlink_attacks</code>); stripped URL <code>userinfo</code> in <code>_redact_sensitive_keys</code>; and hardened stale-lock eviction and lock-timeout state fallback in <code>config.py</code>.
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Playwright SSRF <code>route.fulfill</code> Pinning, WebSocket Blocking &amp; Container Runtime Lockdown (<code>sandbox_tools.py</code>, <code>Containerfile</code>, <code>smrtk.py</code>) (v48.0)</div>
+              <div class="milestone-desc">
+                Forced Playwright HTTP(S) traffic in <code>search_web</code> and <code>fetch_webpage</code> through our DNS-pinning <code>httpx</code> client via <code>route.fulfill</code>, closed WebSockets via <code>page.route_web_socket</code>, disabled WebRTC, added IPv4-first dual-stack fallback in <code>_SSRFSafeNetworkBackend</code>, enabled <code>PYTHONNOUSERSITE=1</code>, locked <code>.local</code>/<code>.cargo/bin</code>/<code>.rustup</code> read-only in <code>Containerfile</code>, and scoped <code>/app/workspace/tools</code> strictly to <code>execute_bash</code>.
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Wrapper Env Sync, Tool Validation &amp; Installer Polish (Wrapper Docs, <code>setup_wsl2.sh</code>, <code>chimerax_mcp_server.py</code>) (v48.0)</div>
+              <div class="milestone-desc">
+                Fixed <code>smrtk-agent</code> wrapper docs to source <code>~/.smrtk_llm.env</code> and validate <code>SESSION_NAME</code>; added top-level comma splitting for Cargo inline tables and pre-flight <code>.ts</code>/<code>.rs</code> validation + <code>real_target</code> registry matching in <code>edit_code</code>; locked <code>compact_context</code> registry/history saves; switched ChimeraX extension checks to boundary-aware regex; tightened <code>setup_wsl2.sh</code> YAML quoting, <code>curl -fsSL</code>, and root <code>-y</code> forwarding; and set <code>0755</code> permissions on <code>logs/</code> and <code>skills/</code>.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 19 -->
+      <section id="step-19" class="step-section" data-tags="security tools agents memory">
+        <div class="step-header">
+          <div class="step-title-group">
+            <div class="step-badges">
+              <span class="version-pill">v49.0</span>
+              <span class="step-number">Step 19</span>
+              <span class="tag tag-security">Cold-Start Audits</span>
+              <span class="tag tag-tools">MCP Pipe &amp; Jobs</span>
+              <span class="tag tag-agents">100-Test Suite</span>
+            </div>
+            <h3 class="step-title">Multi-Round Cold-Start Reliability &amp; Security Hardening, MCP Pipe/Timeout Alignment, Confluence Guard Lockdown &amp; 100-Test Benchmark Suite</h3>
+          </div>
+        </div>
+        <div class="step-body">
+          <div class="subsection-heading">🚀 Main Architectural Milestones</div>
+          <div class="milestone-list">
+            <div class="milestone-card">
+              <div class="milestone-title">Crash Recovery, History Integrity, Wave Serialization &amp; State Locking (<code>smrtk.py</code>, <code>config.py</code>) (v49.0)</div>
+              <div class="milestone-desc">
+                Added Brain LLM retries, deterministic <code>response_stream.close()</code>, <code>reconcile_dangling_tool_calls</code>, and malformed <code>tool_calls</code>/empty-ID sanitization; scoped <code>cli_prompt_completed</code> and <code>consecutive_container_crashes</code> inside the turn loop with <code>interactive_turn_in_progress</code> auto-resume; re-raised dead primary transport errors; aligned external MCP timeouts (<code>60s</code>/<code>62s</code>) and worker exits; added pre-boot host job reconciliation (<code>_reconcile_stale_bg_jobs_on_host</code>), <code>_FILE_EDIT_LOCKS</code>, and <code>analyze_files(..., output_filepath=...)</code> wave writer gating; and removed unlocked state fallbacks in <code>config.py</code>.
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Sandbox Tooling, Background Jobs, Anti-Deletion &amp; MCP Pipe Hygiene (<code>sandbox_tools.py</code>, <code>chimerax_mcp_server.py</code>) (v49.0)</div>
+              <div class="milestone-desc">
+                Added <code>_CONTAINER_BOOT_ID</code> PID-reuse isolation, atomic 9-slot caps, unknown-ID kill errors, <code>CancelledError</code> propagation, and sync <code>delegate_task</code> tracking; enforced <code>stdin=DEVNULL</code> across <code>create_tool</code>/<code>edit_code</code>/<code>analyze_files</code> subprocesses; typed all optional <code>@mcp.tool</code> parameters with <code>Optional[...]</code>; hardened <code>_contains_destructive_bash_cmd</code> (wrappers, <code>$(...)</code>/backticks, keywords, redirects, <code>command -p</code>, safe child temp cleanup) and stripped host-bridge env vars; improved SQLite multi-stmt <code>SELECT</code>, <code>create_tool</code>/<code>edit_code</code>, streaming file slicing, <code>compact_context</code> State Ledger, and bounded <code>&lt;60s</code> ChimeraX <code>save_image</code> polling.
+              </div>
+            </div>
+            <div class="milestone-card">
+              <div class="milestone-title">Installer, Confluence Path Normalization &amp; 100-Test Benchmark Suite (<code>setup_wsl2.sh</code>, <code>confluence_wiki.py</code>, <code>tests.tsv</code>) (v49.0)</div>
+              <div class="milestone-desc">
+                Updated <code>setup_wsl2.sh</code> to source <code>~/.smrtk_llm.env</code> early, preserve real API keys, and strip <code>/v1</code> on Ollama URLs; locked down <code>confluence_wiki.py</code> (empty <code>space_key</code> fail-closed, forged <code>container.space</code> blocks, quote-aware <code>ORDER BY</code> CQL wrapping, and <code>cmd_raw_get</code>/<code>get_json</code> iterative decode + dot-segment rejection + <code>posixpath.normpath</code> + <code>re.finditer</code>); and curated <code>tests.tsv</code> to <strong>100</strong> clean, diverse tests with HTML deliverables, passing fresh from-scratch cold-start reviews with zero CRITICAL or MAJOR issues.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- COMPLETE REFERENCE -->
       <section id="reference" class="step-section" data-tags="agents tools memory security ui">
         <div class="step-header">
           <div class="step-title-group">
             <div class="step-badges">
-              <span class="version-pill">v42.3 Reference</span>
+              <span class="version-pill">v49.0 Reference</span>
               <span class="step-number">System Inventory</span>
             </div>
             <h3 class="step-title">Complete Reference: Agent Roles &amp; Sandbox Tools</h3>
@@ -1455,32 +1683,32 @@
               <tbody>
                 <tr>
                   <td><strong>The Brain</strong></td>
-                  <td><code>BRAIN_CONFIG</code></td>
+                  <td><code>ACTIVE_BRAIN_PROFILE</code> (<code>LLM_PROFILES</code>)</td>
                   <td>Primary orchestrator, conversation manager, planning, and tool dispatcher.</td>
                 </tr>
                 <tr>
                   <td><strong>The Coder</strong></td>
-                  <td><code>CODER_CONFIG</code></td>
+                  <td><code>ACTIVE_CODER_PROFILE</code> (<code>LLM_PROFILES</code>)</td>
                   <td>Polyglot CLI tool builder (<code>create_tool</code>), surgical patcher (<code>edit_code</code>), and delegated coder (<code>delegate_task</code>).</td>
                 </tr>
                 <tr>
                   <td><strong>The Summarizer</strong></td>
-                  <td><code>SUMMARIZER_CONFIG</code></td>
+                  <td><code>ACTIVE_SUMMARIZER_PROFILE</code> (<code>LLM_PROFILES</code>)</td>
                   <td>2-step targeted handoff context compaction (<code>compact_context</code>) maintaining the State Ledger.</td>
                 </tr>
                 <tr>
                   <td><strong>The Adviser</strong></td>
-                  <td><code>ADVISER_CONFIG</code></td>
+                  <td><code>ACTIVE_ADVISER_PROFILE</code> (<code>LLM_PROFILES</code>)</td>
                   <td>Deep scientific, algorithmic, and architectural strategy consultant (<code>consult_adviser</code>).</td>
                 </tr>
                 <tr>
                   <td><strong>The Analyst</strong></td>
-                  <td><code>ANALYST_CONFIG</code></td>
+                  <td><code>ACTIVE_ANALYST_PROFILE</code> (<code>LLM_PROFILES</code>)</td>
                   <td>High-context multimodal Vision, PDF, Video keyframe, and sliced/regex-filtered log inspector (<code>analyze_files</code>).</td>
                 </tr>
                 <tr>
                   <td><strong>The Architect</strong></td>
-                  <td><code>ARCHITECT_CONFIG</code></td>
+                  <td><code>ACTIVE_ARCHITECT_PROFILE</code> (<code>LLM_PROFILES</code>)</td>
                   <td>Distills multi-step workflows and domain SOPs into reusable <code>SKILL.md</code> playbooks (<code>create_skill</code>).</td>
                 </tr>
                 <tr>
@@ -1490,14 +1718,14 @@
                 </tr>
                 <tr>
                   <td><strong>Auxiliary LLM</strong></td>
-                  <td><code>AUXILIARY_LLM_CONFIG</code></td>
+                  <td><code>AUXILIARY_ENDPOINTS</code></td>
                   <td>Secondary model queries, translations, and custom multimodal requests (<code>query_auxiliary_llm</code>).</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
-          <div class="subsection-heading" style="margin-top: 2rem;">🛠️ Complete Built-In Tool Inventory (22 Core Tools)</div>
+          <div class="subsection-heading" style="margin-top: 2rem;">🛠️ Complete Built-In Tool &amp; Meta-Tool Inventory (25 Tools)</div>
           <div class="table-wrapper">
             <table>
               <thead>
@@ -1511,7 +1739,7 @@
                 <tr>
                   <td><strong>Execution &amp; Async Jobs</strong></td>
                   <td><code>execute_bash</code></td>
-                  <td>Run foreground (120s) or background (up to 10h) Linux commands with Head+Tail pointer logging.</td>
+                  <td>Run foreground (180s default, up to 600s) or background (up to 10h) Linux commands with Head+Tail pointer logging.</td>
                 </tr>
                 <tr>
                   <td></td>
@@ -1571,7 +1799,7 @@
                 <tr>
                   <td></td>
                   <td><code>fast_decision</code></td>
-                  <td>Ultra-fast System-1 <code>choice</code>, <code>boolean</code>, <code>score</code>, or <code>custom</code> regex decision.</td>
+                  <td>Ultra-fast System-1 <code>choice</code>, <code>boolean</code>, <code>score</code>, or <code>custom_questions</code> decision.</td>
                 </tr>
                 <tr>
                   <td></td>
@@ -1606,7 +1834,7 @@
                 <tr>
                   <td></td>
                   <td><code>read_memory</code></td>
-                  <td>Retrieve a specific archival memory JSON record.</td>
+                  <td>Retrieve a specific archival Markdown (<code>.md</code>) memory record.</td>
                 </tr>
                 <tr>
                   <td></td>

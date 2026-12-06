@@ -73,6 +73,45 @@ def collect_flag_values(flag):
     return vals
 
 
+_DOCX_COVERED_PARAS = set()
+_LOADED_PDF_ANNS = []
+_PDF_ANNOTATED_PAGES = {}
+
+
+def _resolve_scratch_file(base_dir, rel_name):
+    """Locate `rel_name` inside `base_dir` (e.g. directory of report_spec.json) or fallback `scratch_audit/`."""
+    if base_dir:
+        c1 = os.path.join(base_dir, rel_name)
+        if os.path.exists(c1):
+            return c1
+    c2 = os.path.join("scratch_audit", rel_name)
+    if os.path.exists(c2):
+        return c2
+    if os.path.exists(rel_name):
+        return rel_name
+    return c1 if base_dir else c2
+
+
+def _extract_location_p_numbers(loc_str):
+    """Extract all paragraph numbers referenced inside `loc_str`, supporting `[P13]`, `[P13, P14, P56]`, and ranges `[P37–P38]`."""
+    if not loc_str:
+        return []
+    out = []
+    # Expand P-ranges like P37-P38 or P37–39
+    for m_rng in re.finditer(r"\bP(\d+)\s*[\u2013\u2014-]\s*P?(\d+)\b", loc_str):
+        a, b = int(m_rng.group(1)), int(m_rng.group(2))
+        if 0 < a <= b and (b - a) <= 25:
+            for k in range(a, b + 1):
+                s_k = str(k)
+                if s_k not in out:
+                    out.append(s_k)
+    for m_p in re.finditer(r"\bP(\d+(?:\.\d+)?)\b", loc_str):
+        tok = m_p.group(1)
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
 def preflight_docx_pair(docx_path, edits_json_path, autofix=False):
     print(f"=== PREFLIGHT DOCX EDITS: {os.path.basename(edits_json_path)} -> {os.path.basename(docx_path)} ===")
     if not os.path.isfile(docx_path):
@@ -117,10 +156,13 @@ def preflight_docx_pair(docx_path, edits_json_path, autofix=False):
     n_comment_only = 0
     modified_json = False
 
+    _id_tok_re = re.compile(r"\b(?:[A-Z][a-z]{2}[A-Z](?:-[A-Za-z0-9]+)?|[A-Z]{2,6}\d{1,5}[A-Za-z0-9-]*)\b")
+
     for idx, edit in enumerate(edits, 1):
         target = edit["target"]
         repl = edit.get("replacement")
         comment_str = edit.get("comment") or ""
+        cat_str = (edit.get("category") or "").lower()
         is_tc = is_meaningful_replacement(target, repl)
         if is_tc:
             n_track_changes += 1
@@ -130,6 +172,10 @@ def preflight_docx_pair(docx_path, edits_json_path, autofix=False):
         target_sub = edit.get("para_sub")
         target_tbl = edit.get("para_tbl")
         occ = int(edit.get("occurrence") or 1)
+        if target_p is not None:
+            _DOCX_COVERED_PARAS.add(f"P{target_p}")
+        if target_tbl is not None:
+            _DOCX_COVERED_PARAS.add(f"T{target_tbl}")
 
         # Guardrail 1: Block destructive deletion of mandatory journal declaration paragraphs
         # (Allow word-level or phrase-level typo fixes inside declaration paragraphs, e.g., 'ProteomicsXchange' -> 'ProteomeXchange')
@@ -179,6 +225,39 @@ def preflight_docx_pair(docx_path, edits_json_path, autofix=False):
                     f"but 'replacement' modifies the text! Omit 'replacement' for comment-only items."
                 )
 
+            # Guardrail 5: Block accidental mutation of biological/gene/protein/strain identifiers not mentioned in comment
+            t_ids = set(_id_tok_re.findall(target))
+            r_ids = set(_id_tok_re.findall(repl))
+            dropped_ids = t_ids - r_ids
+            added_ids = r_ids - t_ids
+            if dropped_ids and added_ids and comment_str:
+                comm_low = comment_str.lower()
+                for did in sorted(dropped_ids):
+                    for aid in sorted(added_ids):
+                        if did.lower() not in comm_low and aid.lower() not in comm_low and "nomenclature" not in cat_str:
+                            # Check if did and aid are distinct identifiers (not just hyphen/case normalization)
+                            if re.sub(r"[^a-z0-9]", "", did.lower()) != re.sub(r"[^a-z0-9]", "", aid.lower()):
+                                guardrail_errors += 1
+                                print(
+                                    f"  [FAIL] Item #{idx} (para={target_p}): Track Change mutates identifier '{did}' -> '{aid}', "
+                                    f"which is NOT mentioned in 'comment' ('{comment_str[:65]}')! Fix the accidental transcription typo in 'replacement'."
+                                )
+
+            # Guardrail 6: Block inverted parenthesis edits that worsen paragraph parenthesis balance
+            if target_p is not None and target_p in para_texts_by_idx:
+                p_orig = para_texts_by_idx[target_p]
+                old_imb = abs(p_orig.count("(") - p_orig.count(")"))
+                if target in p_orig:
+                    p_new = p_orig.replace(target, repl, 1)
+                    new_imb = abs(p_new.count("(") - p_new.count(")"))
+                    if new_imb > old_imb and (target.count(")") != repl.count(")") or target.count("(") != repl.count("(")):
+                        guardrail_errors += 1
+                        print(
+                            f"  [FAIL] Item #{idx} (para={target_p}): Replacement worsens parenthesis balance in [P{target_p}] "
+                            f"(before: {p_orig.count('(')} '(' vs {p_orig.count(')')} ')'; after: {p_new.count('(')} '(' vs {p_new.count(')')} ')')! "
+                            f"Verify whether ')' should be ADDED rather than deleted."
+                        )
+
         if target_p is not None and target_p in top_paras:
             p_el = top_paras[target_p]
             p_txt = get_para_full_text(p_el)
@@ -207,6 +286,8 @@ def preflight_docx_pair(docx_path, edits_json_path, autofix=False):
 
         if found_locs:
             first_lbl, first_pid = found_locs[0]
+            if first_pid is not None:
+                _DOCX_COVERED_PARAS.add(f"P{first_pid}")
             all_lbls = ", ".join(l for l, _ in found_locs[:5])
             if target_p is None and first_lbl.startswith("[TABLE"):
                 exact_hits += 1
@@ -241,7 +322,7 @@ def preflight_docx_pair(docx_path, edits_json_path, autofix=False):
     return misses == 0 and guardrail_errors == 0
 
 
-def preflight_pdf_pair(pdf_path, anns_json_path):
+def preflight_pdf_pair(pdf_path, anns_json_path, ms_txt_path=None):
     print(f"\n=== PREFLIGHT PDF ANNOTATIONS: {os.path.basename(anns_json_path)} -> {os.path.basename(pdf_path)} ===")
     if not os.path.isfile(pdf_path):
         print(f"  [FAIL] PDF file not found: {pdf_path}")
@@ -255,8 +336,72 @@ def preflight_pdf_pair(pdf_path, anns_json_path):
     norm_anns = validate_and_normalize_pdf_anns(
         raw_anns, len(info["page_obj_nums"]), info["page_mediaboxes"], "px", 200.0, anns_json_path
     )
+    pdf_bn = os.path.basename(pdf_path)
+    _PDF_ANNOTATED_PAGES.setdefault(pdf_bn, set())
+    for a in norm_anns:
+        _LOADED_PDF_ANNS.append((pdf_bn, a))
+        if a.get("page"):
+            _PDF_ANNOTATED_PAGES[pdf_bn].add(int(a["page"]))
+
+    # Check figure_page_map.txt or sequential figure-per-page alignment
+    scratch_dir = os.path.dirname(os.path.abspath(anns_json_path))
+    fig_map_path = _resolve_scratch_file(scratch_dir, "figure_page_map.txt")
+    fig_page_map = {}
+    if os.path.isfile(fig_map_path):
+        for ln in open(fig_map_path, encoding="utf-8", errors="replace"):
+            m_fp = re.search(r"Page\s+(\d+)\b.*?\b((?:Supplementary\s+|Extended\s+Data\s+|Expanded\s+View\s+)?(?:Figure|Fig\.?)\s*(?:EV|ED|S)?\d+)", ln, re.I)
+            if m_fp:
+                fig_num_tok = re.sub(r"\s+", " ", m_fp.group(2).strip()).lower()
+                fig_page_map[fig_num_tok] = int(m_fp.group(1))
+
+    is_supp_pdf = any(k in pdf_bn.lower() for k in ("supp", "extended", "expanded", "si_"))
+    for idx_a, a in enumerate(norm_anns, 1):
+        pnum = int(a.get("page") or 1)
+        panel_str = (a.get("panel") or "") + " " + (a.get("title") or "")
+        m_pan_fig = re.search(r"\b(Supplementary\s+Figure|Figure|Fig\.?)\s*(S|EV|ED)?(\d+)\b", panel_str, re.I)
+        if m_pan_fig:
+            is_s = bool(m_pan_fig.group(2)) or ("supp" in m_pan_fig.group(1).lower())
+            f_idx = int(m_pan_fig.group(3))
+            canon_key = f"figure {'s' if is_s else ''}{f_idx}"
+            if fig_page_map and canon_key in fig_page_map and fig_page_map[canon_key] != pnum:
+                print(
+                    f"  [WARN] PDF Annotation #{idx_a}: panel='{a.get('panel')}' specifies {m_pan_fig.group(0)}, "
+                    f"which is on Page {fig_page_map[canon_key]} in figure_page_map.txt, NOT Page {pnum}!"
+                )
+            elif not fig_page_map and len(info["page_obj_nums"]) <= 12:
+                # In standard 1-figure-per-page Main or Supplementary PDFs, check if Figure [S]k is placed on page k-1 or k+1
+                if ((is_supp_pdf and is_s) or (not is_supp_pdf and not is_s)) and abs(f_idx - pnum) == 1:
+                    print(
+                        f"  [WARN] PDF Annotation #{idx_a}: panel='{a.get('panel')}' ({m_pan_fig.group(0)}) is assigned to "
+                        f"Page {pnum} of {pdf_bn} ({len(info['page_obj_nums'])} pp.) — verify that Page {pnum} is not off by 1!"
+                    )
+
+    if not ms_txt_path:
+        cand_ms = _resolve_scratch_file(scratch_dir, "manuscript_indexed.txt")
+        if os.path.isfile(cand_ms):
+            ms_txt_path = cand_ms
+    ms_norm = ""
+    if ms_txt_path and os.path.isfile(ms_txt_path):
+        ms_norm = re.sub(r"\s+", " ", norm_typo(open(ms_txt_path, encoding="utf-8", errors="replace").read())).lower()
+
+    quote_errs = 0
+    if ms_norm:
+        for idx_a, a in enumerate(norm_anns, 1):
+            c_txt = a.get("comment") or ""
+            for m_q in re.finditer(r"(?:legend|manuscript|text)\s+(?:states|reads|says|describes)\s*[:,-]?\s*[\"']([^\"']{30,})[\"']", c_txt, re.I):
+                q_cand = re.sub(r"\s+", " ", norm_typo(m_q.group(1))).strip().lower()
+                if q_cand not in ms_norm:
+                    quote_errs += 1
+                    print(
+                        f"  [FAIL] PDF Annotation #{idx_a} (page={a.get('page')}): attributes fabricated quote to manuscript/legend: "
+                        f"\"{m_q.group(1)[:75]}...\" (not found in {ms_txt_path})!"
+                    )
+
     n_boxed = sum(1 for a in norm_anns if a.get("box") is not None)
     n_page = sum(1 for a in norm_anns if a.get("box") is None)
+    if quote_errs > 0:
+        print(f"  Summary: FAIL — {quote_errs} fabricated manuscript/legend quote(s) in {anns_json_path}.")
+        return False
     print(f"  Summary: PASS — {len(norm_anns)} valid annotation(s) ({n_boxed} box-anchored, {n_page} page-level) across {len(info['page_obj_nums'])} PDF page(s).")
     if len(norm_anns) > 0 and n_boxed == 0:
         print(
@@ -272,13 +417,28 @@ def preflight_report_spec(spec_path, ms_txt_path, reb_txt_path, extra_txt_paths=
         print(f"  [FAIL] Report spec file not found: {spec_path}")
         return False
 
-    if not ms_txt_path and os.path.isfile("scratch_audit/manuscript_indexed.txt"):
-        ms_txt_path = "scratch_audit/manuscript_indexed.txt"
+    scratch_dir = os.path.dirname(os.path.abspath(spec_path))
+    if not ms_txt_path:
+        cand_ms = _resolve_scratch_file(scratch_dir, "manuscript_indexed.txt")
+        if os.path.isfile(cand_ms):
+            ms_txt_path = cand_ms
     if not reb_txt_path:
-        for cand in ("scratch_audit/rebuttal_indexed.txt", "rebuttal_indexed.txt"):
-            if os.path.isfile(cand):
-                reb_txt_path = cand
-                break
+        cand_reb = _resolve_scratch_file(scratch_dir, "rebuttal_indexed.txt")
+        if os.path.isfile(cand_reb):
+            reb_txt_path = cand_reb
+    if not cover_txt_path:
+        cand_cov = _resolve_scratch_file(scratch_dir, "cover_indexed.txt")
+        if os.path.isfile(cand_cov):
+            cover_txt_path = cand_cov
+    # Auto-discover supp_*_indexed.txt in scratch_dir
+    extra_txt_paths = list(extra_txt_paths or [])
+    for s_dir in ({scratch_dir, "scratch_audit"} if scratch_dir else {"scratch_audit"}):
+        if s_dir and os.path.isdir(s_dir):
+            for fn in sorted(os.listdir(s_dir)):
+                if fn.startswith("supp_") and fn.endswith("_indexed.txt"):
+                    full_s = os.path.join(s_dir, fn)
+                    if full_s not in extra_txt_paths:
+                        extra_txt_paths.append(full_s)
 
     ms_paras = load_indexed_paragraphs(ms_txt_path)
     reb_paras = load_indexed_paragraphs(reb_txt_path)
@@ -308,8 +468,9 @@ def preflight_report_spec(spec_path, ms_txt_path, reb_txt_path, extra_txt_paths=
     total_f = 0
     referenced_imgs = set()
     crop_dirs = set()
-    if os.path.isdir("scratch_audit/crops"):
-        crop_dirs.add(os.path.abspath("scratch_audit/crops"))
+    cand_crops_dir = _resolve_scratch_file(scratch_dir, "crops")
+    if os.path.isdir(cand_crops_dir):
+        crop_dirs.add(os.path.abspath(cand_crops_dir))
 
     # Check for unreplaced <<REPLACE:...>> template placeholders
     leftover_ph = re.findall(r"<<REPLACE:[^>]*>>", raw_spec_str)
@@ -386,8 +547,32 @@ def preflight_report_spec(spec_path, ms_txt_path, reb_txt_path, extra_txt_paths=
                         print(f"  [SKIP] Finding {fid}: quote_para '{qpara}' skipped (external prefix '{pfx_low}')")
                 else:
                     if ms_paras and qpara not in ms_paras:
-                        errors += 1
-                        print(f"  [FAIL] Finding {fid}: quote_para '{qpara}' not found in {ms_txt_path}")
+                        if reb_paras and qpara in reb_paras:
+                            errors += 1
+                            print(
+                                f"  [FAIL] Finding {fid}: quote_para '{qpara}' is in {reb_txt_path}, not {ms_txt_path} — "
+                                f"prefix with 'Rebuttal:{qpara}'!"
+                            )
+                        else:
+                            errors += 1
+                            print(f"  [FAIL] Finding {fid}: quote_para '{qpara}' not found in {ms_txt_path}")
+                    elif ms_paras and qpara in ms_paras:
+                        # Check if finding 'location' explicitly names a completely different [P#] than quote_para
+                        m_loc_p = _extract_location_p_numbers(f.get("location") or "")
+                        if m_loc_p and qpara.startswith("P"):
+                            qp_num_s = qpara[1:]
+                            qp_base_s = qp_num_s.split(".")[0]
+                            if qp_num_s not in m_loc_p and qp_base_s not in m_loc_p:
+                                try:
+                                    min_dist = min(abs(float(qp_num_s) - float(lp)) for lp in m_loc_p)
+                                    if min_dist > 2.0:
+                                        errors += 1
+                                        print(
+                                            f"  [FAIL] Finding {fid}: location specifies {[f'P{x}' for x in m_loc_p]} "
+                                            f"but 'quote_para' is '{qpara}' ('{ms_paras[qpara][:60]}...')! Align quote_para with location."
+                                        )
+                                except ValueError:
+                                    pass
 
             if vquote and (ms_full_norm or reb_full_norm or extra_full_norm):
                 vq_clean = re.sub(r"\s+", " ", norm_typo(vquote)).strip().lower()
@@ -404,17 +589,53 @@ def preflight_report_spec(spec_path, ms_txt_path, reb_txt_path, extra_txt_paths=
                             f"  [FAIL] Finding {fid}: verbatim_quote does not match ground-truth text "
                             f"(use 'quote_para' instead of manual quotes to prevent note drift!): \"{vquote[:80]}...\""
                         )
+            elif not vquote and (ms_full_norm or reb_full_norm or extra_full_norm):
+                # When verbatim_quote is empty, check any explicit manuscript/legend quote inside 'issue'
+                issue_str = f.get("issue") or ""
+                ms_space = re.sub(r"\s+", " ", ms_full_norm)
+                reb_space = re.sub(r"\s+", " ", reb_full_norm)
+                ext_space = re.sub(r"\s+", " ", extra_full_norm)
+                for m_iq in re.finditer(r"(?:legend|manuscript|text)\s+(?:states|reads|says|describes)\s*[:,-]?\s*[\"']([^\"']{15,})[\"']", issue_str, re.I):
+                    iq_clean = re.sub(r"\s+", " ", norm_typo(m_iq.group(1))).strip().lower()
+                    if iq_clean not in ms_space and iq_clean not in reb_space and iq_clean not in ext_space:
+                        print(
+                            f"  [WARN] Finding {fid}: 'issue' attributes unverified quote to manuscript/legend: "
+                            f"\"{m_iq.group(1)[:75]}\" (not found verbatim in source text — verify before reporting!)."
+                        )
+
+            no_ffmpeg_in_log = False
+            v_log_path = _resolve_scratch_file(scratch_dir, "04_video_storyboard.log")
+            if os.path.isfile(v_log_path):
+                v_log = open(v_log_path, encoding="utf-8", errors="replace").read()
+                if "VIDEO AUDIT GAP — NO FFMPEG" in v_log:
+                    no_ffmpeg_in_log = True
 
             for img in f.get("images", []):
                 ipath = img.get("path", "")
+                icap = img.get("caption", "") or ""
                 if not ipath or not os.path.isfile(ipath):
                     errors += 1
                     print(f"  [FAIL] Finding {fid}: image file not found on disk: '{ipath}'")
                 else:
                     abs_ip = os.path.abspath(ipath)
+                    bn_low = os.path.basename(abs_ip).lower()
                     referenced_imgs.add(abs_ip)
                     cdir_ip = os.path.dirname(abs_ip)
                     crop_dirs.add(cdir_ip)
+                    # Guardrail: Block attaching a static figure crop (e.g. figS3b.jpg) to a Video/Movie finding
+                    if re.match(r"^fig(?:ure)?[_-]?(?:ev|ed|s)?\d+", bn_low) and not any(k in bn_low for k in ("video", "movie", "frame", "storyboard")):
+                        if re.search(r"\b(?:video|movie)\s*(?:ev|ed|s)?\s*\d+\b", f_title + " " + loc_low, re.I) and not re.search(r"\bfig(?:ure)?\.?\s*(?:ev|ed|s)?\d+", f_title + " " + loc_low, re.I):
+                            errors += 1
+                            print(
+                                f"  [FAIL] Finding {fid} ('{f_title[:50]}'): attaches figure crop '{os.path.basename(abs_ip)}' "
+                                f"to a Video/Movie finding! Do not misattribute static figure crops as video frames."
+                            )
+                    if no_ffmpeg_in_log and re.search(r"\bframe\s+extracted\s+from\s+(?:video|movie)\b", icap, re.I) and "_frame_" not in bn_low:
+                        errors += 1
+                        print(
+                            f"  [FAIL] Finding {fid}: image caption claims '{icap[:65]}', but ffmpeg was not available and "
+                            f"'{os.path.basename(abs_ip)}' is not an extracted video frame!"
+                        )
                     # Check if ipath is an older version (e.g. *_v1.jpg) when a newer *_v2.jpg / *_v3.jpg exists in cdir_ip
                     m_ver = re.match(r"^(.+)_v(\d+)(\.[a-zA-Z0-9]+)$", os.path.basename(abs_ip))
                     if m_ver and os.path.isdir(cdir_ip):
@@ -455,14 +676,106 @@ def preflight_report_spec(spec_path, ms_txt_path, reb_txt_path, extra_txt_paths=
             abs_f = os.path.abspath(os.path.join(cdir, fn))
             if abs_f not in referenced_imgs:
                 stem_no_v = re.sub(r"_v\d+$", "", os.path.splitext(low)[0])
-                if stem_no_v in ref_base_stems:
+                if stem_no_v in ref_base_stems or any(r_s.startswith(stem_no_v + "_") or stem_no_v.startswith(r_s + "_") for r_s in ref_base_stems):
                     continue
                 orphans.append(fn)
         if orphans:
+            more_sfx = f" (+ {len(orphans) - 8} more)" if len(orphans) > 8 else ""
             print(
-                f"  [WARN] {len(orphans)} unreferenced crop/storyboard image(s) in {cdir}: {', '.join(orphans[:8])}. "
+                f"  [WARN] {len(orphans)} unreferenced crop/storyboard image(s) in {cdir}: {', '.join(orphans[:8])}{more_sfx}. "
                 f"Ensure every visual finding crop is embedded in report_spec.json 'images'."
             )
+
+    # Cross-Spec Consistency Check (report_spec.json <-> fig_anns.json)
+    if _LOADED_PDF_ANNS:
+        _num_unit_re = re.compile(r"\b(\d+\.\d+)\s*(?:\+/-|\u00b1)?\s*(?:\d+\.\d+\s*)?(nm|\u00b5m|\u03bcm|um|mm|\u00c5|mM|\u00b5M|nM|%)\b")
+        ann_by_id = {}
+        for _, pa in _LOADED_PDF_ANNS:
+            aid = (pa.get("id") or "").strip()
+            if aid:
+                ann_by_id.setdefault(aid, []).append(pa)
+        for sec in spec.get("sections", []):
+            for f in sec.get("findings", []):
+                fid = (f.get("id") or "").strip()
+                if fid and fid in ann_by_id:
+                    r_fix = f.get("fix") or ""
+                    r_nums = {(m.group(1), m.group(2)) for m in _num_unit_re.finditer(r_fix)}
+                    for pa in ann_by_id[fid]:
+                        a_fix = (pa.get("fix") or "") + " " + (pa.get("comment") or "")
+                        # Extract numbers after "restate/change/replace ... as/to"
+                        for m_to in re.finditer(r"(?:restate|change|replace|correct|should\s+read|write)\b[^.;]{0,45}?['\"]?(\d+\.\d+)\s*(?:\+/-|\u00b1)?\s*(?:\d+\.\d+\s*)?(nm|\u00b5m|\u03bcm|um|mm|\u00c5|mM|\u00b5M|nM|%)", a_fix, re.I):
+                            a_val, a_unit = m_to.group(1), m_to.group(2)
+                            same_unit_r = [rv for rv, ru in r_nums if ru == a_unit]
+                            if same_unit_r and a_val not in same_unit_r:
+                                errors += 1
+                                print(
+                                    f"  [FAIL] CROSS-SPEC NUMERICAL CONTRADICTION on Finding {fid}: report_spec.json recommends "
+                                    f"'{same_unit_r[0]} {a_unit}' while PDF annotation recommends '{a_val} {a_unit}'! Align both specs."
+                                )
+
+    # Cross-check Phase 1 must_review_checklist.json & DOCX-vs-HTML parity
+    # Scope report_paras to primary quote_para and bracketed [P#] / [T#] in location (never incidental prose mentions in 'issue')
+    report_paras = set()
+    report_all_text = raw_spec_str.lower()
+    for sec in spec.get("sections", []):
+        for f in sec.get("findings", []):
+            qp = (f.get("quote_para") or "").strip()
+            if qp and ":" not in qp:
+                base_qp = qp.split(".")[0]
+                if base_qp.startswith(("P", "T")):
+                    report_paras.add(base_qp)
+            loc_str = f.get("location") or ""
+            if not any(k in loc_str.lower() for k in ("rebuttal", "cover letter", "supplement", "table s")):
+                for mp in _extract_location_p_numbers(loc_str):
+                    report_paras.add(f"P{mp.split('.')[0]}")
+                for mt in re.findall(r"\[(?:T|Table\s*)(\d+)", loc_str, re.I):
+                    report_paras.add(f"T{mt}")
+
+    if _DOCX_COVERED_PARAS:
+        unsynced_p = sorted(
+            [p for p in report_paras if (p.startswith("P") or p.startswith("T")) and p not in _DOCX_COVERED_PARAS],
+            key=lambda s: (0 if s.startswith("P") else 1, int(s[1:]) if s[1:].isdigit() else 9999),
+        )
+        if unsynced_p:
+            more_p = f" (+ {len(unsynced_p) - 15} more)" if len(unsynced_p) > 15 else ""
+            print(
+                f"  [WARN: CROSS-DELIVERABLE SYNC GAP] {len(unsynced_p)} primary manuscript anchor(s) (quote_para / location [P#]/[T#]) in {os.path.basename(spec_path)} "
+                f"have 0 corresponding Track Changes or Margin Comments in text_edits.json: {', '.join(unsynced_p[:15])}{more_p}. "
+                f"Add DOCX edits/comments for primary defect anchors so the Word deliverable matches the HTML report!"
+            )
+
+    checklist_json_p = _resolve_scratch_file(scratch_dir, "must_review_checklist.json")
+    if os.path.isfile(checklist_json_p):
+        try:
+            mr_items = json.load(open(checklist_json_p, encoding="utf-8"))
+            unaddressed_mr = []
+            for mr in mr_items:
+                mr_id = (mr.get("id") or "").lower()
+                if mr_id and mr_id in report_all_text:
+                    continue
+                anchors = mr.get("anchors") or []
+                if not anchors and mr.get("para"):
+                    anchors = [f"[{mr['para']}]"]
+                summary_txt = mr.get("summary") or mr.get("alert") or ""
+                if not anchors:
+                    continue
+                covered = False
+                for a in anchors:
+                    a_clean = a.strip("[]")
+                    if a_clean in report_paras or a_clean in _DOCX_COVERED_PARAS or a.lower() in report_all_text or a_clean.lower() in report_all_text:
+                        covered = True
+                        break
+                if not covered:
+                    unaddressed_mr.append(f"{mr.get('id', 'MR')} {anchors[:3]} ({mr.get('source', '')}): {summary_txt[:85]}")
+            if unaddressed_mr:
+                more_mr = f" (+ {len(unaddressed_mr) - 10} more)" if len(unaddressed_mr) > 10 else ""
+                print(
+                    f"  [WARN: PHASE 1 MUST-REVIEW ITEMS NOT YET IN REPORT/DOCX ({len(unaddressed_mr)} item(s)){more_mr}]:"
+                )
+                for umr in unaddressed_mr[:10]:
+                    print(f"    - {umr}")
+        except Exception:
+            pass
 
     if errors == 0:
         skip_note = f" ({skipped} external/rebuttal quote(s) skipped)" if skipped else ""
@@ -485,6 +798,10 @@ def main():
     extra_txts = collect_flag_values("--extra-txt")
     autofix = "--autofix-para" in sys.argv
 
+    if not docx_pairs and not pdf_pairs and not reports:
+        sys.stderr.write("ERROR: No --docx, --pdf, or --report arguments provided.\n\n")
+        sys.exit(__doc__)
+
     ms_txt = ms_txts[0] if ms_txts else None
     reb_txt = reb_txts[0] if reb_txts else None
     cov_txt = cov_txts[0] if cov_txts else None
@@ -501,7 +818,7 @@ def main():
         if ":" not in pair:
             sys.exit(f"ERROR: --pdf argument must be INPUT.pdf:ANNS.json, got '{pair}'")
         p_path, j_path = pair.split(":", 1)
-        if not preflight_pdf_pair(p_path, j_path):
+        if not preflight_pdf_pair(p_path, j_path, ms_txt_path=ms_txt):
             all_ok = False
 
     for r_path in reports:

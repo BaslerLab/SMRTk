@@ -1,4 +1,5 @@
-FROM ghcr.io/prefix-dev/pixi:latest
+# Pinned by manifest digest for reproducible base image builds
+FROM ghcr.io/prefix-dev/pixi:latest@sha256:262b4d0c080dfbf07fd290a40ce97a520c7c9ab8f0bae194117e56c853a5fafe
 
 # ROOT LEVEL: Install system-level scientific, media, and tool compilers
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -48,3 +49,12 @@ RUN pixi init && \
     pixi add --pypi sqlite-vec playwright playwright-stealth && \
     pixi run playwright install chromium && \
     rm -rf ~/.cache/rattler ~/.cache/pip
+
+# Lock down baked runtime, user site-packages, and Rust toolchain binaries as root:root read-only
+USER root
+RUN mkdir -p /home/agent/.local/lib/python3.14/site-packages && \
+    chown -R root:root /app /app/.pixi /app/pixi.toml /app/pixi.lock /home/agent/.local /home/agent/.cargo/bin /home/agent/.rustup && \
+    chmod -R a-w /app/.pixi /app/pixi.toml /app/pixi.lock /home/agent/.local /home/agent/.cargo/bin /home/agent/.rustup && \
+    chown -R agent:agent /app/workspace
+
+USER agent

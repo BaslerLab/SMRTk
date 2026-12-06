@@ -15,7 +15,7 @@ Prevents false completion claims by verifying on disk that:
 Zero external dependencies (uses Python 3 standard library only).
 
 Usage:
-  verify_deliverables.py --dir . [--original-dir ../Original] [--source-text scratch_audit/manuscript_indexed.txt] [--no-counterpart Cover_letter.docx]
+  verify_deliverables.py --dir . [--original-dir ../Original] [--source-text scratch_audit/manuscript_indexed.txt] [--no-counterpart Cover_letter.docx] [--no-figures-in-package] [--skip-workspace-scan]
   verify_deliverables.py --html MANUSCRIPT_AUDIT_REPORT.html --docx Main_AUDITED.docx --pdf Figs_AUDITED.pdf [--source-text indexed.txt]
 """
 import sys
@@ -242,7 +242,24 @@ def main():
             return re.sub(r"[\s_-]+", "_", s.lower()).strip("_")
 
         if os.path.isdir(src_check_dir):
-            for fn in sorted(os.listdir(src_check_dir)):
+            src_files_list = sorted(os.listdir(src_check_dir))
+            src_docx_stems = {
+                _norm_stem(os.path.splitext(fn)[0])
+                for fn in src_files_list
+                if fn.lower().endswith(".docx") and "_audited" not in fn.lower() and not fn.startswith("~$")
+            }
+            # Detect stale case-variant duplicate deliverables (e.g. Text_audited.docx alongside Text_AUDITED.docx)
+            seen_aud_lower = {}
+            for aud_p in audited_docx_in_dir + audited_pdf_in_dir:
+                bn_aud = os.path.basename(aud_p)
+                key_low = bn_aud.lower()
+                if key_low in seen_aud_lower and seen_aud_lower[key_low] != bn_aud:
+                    provenance_warnings.append(
+                        f"DUPLICATE CASE-VARIANT DELIVERABLE: Both '{seen_aud_lower[key_low]}' and '{bn_aud}' exist in {d} — remove the stale lowercase copy!"
+                    )
+                seen_aud_lower[key_low] = bn_aud
+
+            for fn in src_files_list:
                 full = os.path.join(src_check_dir, fn)
                 if not os.path.isfile(full) or fn.startswith("~$"):
                     continue
@@ -257,12 +274,21 @@ def main():
                     ]
                     if not matching_aud:
                         expected_name = os.path.splitext(fn)[0] + "_AUDITED.docx"
-                        missing_counterparts.append(("Audited DOCX", fn, expected_name))
+                        non_canon = [
+                            x for x in all_dir_files
+                            if x.lower().endswith(".docx") and _norm_stem(os.path.splitext(x)[0]).startswith(stem_norm + "_")
+                            and "_audited" not in x.lower()
+                        ]
+                        missing_counterparts.append(("Audited DOCX", fn, expected_name, non_canon[0] if non_canon else None))
                     elif not explicit_docx:
                         for mp in matching_aud:
                             if mp not in docx_files:
                                 docx_files.append(mp)
                 elif low.endswith(".pdf") and not no_figs_in_pkg:
+                    stem_norm = _norm_stem(os.path.splitext(low)[0])
+                    # Skip <stem>.pdf if it is an exact twin of <stem>.docx (e.g. Main_text_v4.pdf alongside Main_text_v4.docx)
+                    if stem_norm in src_docx_stems:
+                        continue
                     # Skip non-figure checklist/summary PDFs unless they were explicitly annotated
                     if any(k in low for k in ("reporting_summary", "checklist", "wrapped_figures", "guideline", "certificate")):
                         continue
@@ -273,7 +299,12 @@ def main():
                     ]
                     if not matching_aud_pdf:
                         expected_pdf = os.path.splitext(fn)[0] + "_AUDITED.pdf"
-                        missing_counterparts.append(("Audited PDF", fn, expected_pdf))
+                        non_canon_p = [
+                            x for x in all_dir_files
+                            if x.lower().endswith(".pdf") and _norm_stem(os.path.splitext(x)[0]).startswith(stem_norm + "_")
+                            and "_audited" not in x.lower()
+                        ]
+                        missing_counterparts.append(("Audited PDF", fn, expected_pdf, non_canon_p[0] if non_canon_p else None))
                     elif not explicit_pdf:
                         for mp in matching_aud_pdf:
                             if mp not in pdf_files:
@@ -318,9 +349,10 @@ def main():
         if not ok:
             all_passed = False
 
-    for dtype_c, src_fn, exp_fn in missing_counterparts:
+    for dtype_c, src_fn, exp_fn, non_canon_fn in missing_counterparts:
+        rename_hint = f" — FOUND non-canonical '{non_canon_fn}'; rename it to '{exp_fn}'!" if non_canon_fn else ""
         rows.append(
-            (dtype_c, exp_fn, "FAIL", f"MISSING COUNTERPART for '{src_fn}' (pass --no-counterpart {src_fn} if intentionally unedited)")
+            (dtype_c, exp_fn, "FAIL", f"MISSING COUNTERPART for '{src_fn}'{rename_hint} (or pass --no-counterpart {src_fn} if intentionally unedited)")
         )
         all_passed = False
 

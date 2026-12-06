@@ -1,4 +1,6 @@
 import asyncio
+import importlib.metadata
+import importlib.util
 import signal
 import os
 import json
@@ -21,7 +23,10 @@ import mimetypes
 import socket
 import ipaddress
 import time
+import threading
+import uuid
 import httpx
+import httpcore
 from typing import Any, Optional, Union, Dict, List
 from datetime import datetime
 from openai import AsyncOpenAI
@@ -86,6 +91,7 @@ FAILURES_DIR = os.path.join(STATE_DIR, "failures")
 JOBS_DIR = os.path.join(STATE_DIR, "jobs")
 BG_JOBS_FILE = os.path.join(JOBS_DIR, "bg_jobs.json")
 _ACTIVE_BG_TASKS: Dict[str, Dict[str, Any]] = {}
+_CONTAINER_BOOT_ID: str = uuid.uuid4().hex
 SANDBOX_DIR = os.path.join(WORKSPACE_DIR, "sandbox")
 OUTPUTS_DIR = os.path.join(WORKSPACE_DIR, "outputs")
 TOOLS_DIR = os.path.join(WORKSPACE_DIR, "tools")
@@ -140,6 +146,60 @@ embedding_client = AsyncOpenAI(
 
 # --- Initialize Decider Config ---
 decider_config = config.DECIDER_CONFIG
+
+def _build_api_args(profile: dict, messages: list, **extra) -> dict:
+    """Copies profile api_params, attaches model/messages/extra, and drops null seed."""
+    args = (profile.get("api_params") or {}).copy()
+    args["model"] = profile["model"]
+    args["messages"] = messages
+    args.update(extra)
+    if args.get("seed") is None:
+        args.pop("seed", None)
+    return args
+
+
+def _first_choice(response, label: str = "LLM"):
+    """Safely extracts response.choices[0] or raises a clear RuntimeError."""
+    choices = getattr(response, "choices", None)
+    if not choices:
+        raise RuntimeError(f"{label} returned an empty choices list.")
+    return choices[0]
+
+
+def _parse_json_object(raw_str: str) -> dict:
+    """Parses JSON via extract_json_payload and enforces a dict top-level shape."""
+    parsed = extract_json_payload(raw_str)
+    if not isinstance(parsed, dict):
+        raise json.JSONDecodeError("Expected top-level JSON object", raw_str or "", 0)
+    return parsed
+
+
+async def _log_token_usage_async(agent_name: str, tokens_in: int, tokens_out: int, thinking_tokens: int = 0) -> None:
+    """Runs file-locked token usage accounting off the asyncio event loop."""
+    await asyncio.to_thread(config.log_token_usage, STATE_DIR, agent_name, tokens_in, tokens_out, thinking_tokens)
+
+
+async def _update_bg_jobs_async(mutator_fn):
+    """Runs file-locked background job state mutation off the asyncio event loop."""
+    return await asyncio.to_thread(config.update_bg_jobs, STATE_DIR, mutator_fn)
+
+
+_FILE_EDIT_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _fit_summarizer_messages(sys_prompt: str, build_user_prompt, recent_text: str, budget_tokens: int) -> list:
+    """Trims oldest prefix of recent_text until summarizer payload fits under budget_tokens."""
+    cur_text = recent_text
+    messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": build_user_prompt(cur_text)}]
+    while cur_text and get_payload_tokens(messages) > budget_tokens:
+        if len(cur_text) <= 500:
+            cur_text = ""
+        else:
+            cut = max(len(cur_text) // 4, 256)
+            cur_text = "... [Older context trimmed to fit summarizer budget] ...\n" + cur_text[cut:]
+        messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": build_user_prompt(cur_text)}]
+    return messages
+
 
 # --- HELPER FUNCTIONS ---
 def extract_thinking_and_content(message) -> tuple[str, str]:
@@ -231,16 +291,19 @@ def load_json(filepath):
     with open(filepath, "r") as f: return json.load(f)
 
 def save_json(filepath, data):
-    """Saves JSON using an atomic write to prevent corruption on crash."""
-    temp_path = f"{filepath}.tmp"
-    
-    # 1. Write to a temporary file first
-    with open(temp_path, "w", encoding="utf-8") as f: 
-        json.dump(data, f, indent=4)
-        
-    # 2. Atomically swap it with the real file
-    # If the system crashes during step 1, the original file is untouched!
-    os.replace(temp_path, filepath)
+    """Saves JSON using an atomic write with a PID+thread-unique temp filename to prevent corruption."""
+    temp_path = f"{filepath}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4)
+        os.replace(temp_path, filepath)
+    except Exception:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except Exception:
+            pass
+        raise
 
 def save_failure_trace(subagent_name: str, payload: dict) -> str:
     """Saves a failure trace / post-mortem diagnostic artifact to state/failures/ for full observability."""
@@ -320,8 +383,12 @@ def build_multimodal_content(text_content: str, media_filepaths: list[str] = Non
         if not clean_path:
             continue
 
-        # Handle remote HTTP(S) URLs directly
+        # Handle remote HTTP(S) URLs strictly after SSRF validation
         if clean_path.startswith("http://") or clean_path.startswith("https://"):
+            url_ok, url_reason = is_safe_web_url(clean_path)
+            if not url_ok:
+                warnings.append(f"[MEDIA URL BLOCKED: '{clean_path}' rejected by SSRF policy ({url_reason}).]")
+                continue
             mime_type, _ = mimetypes.guess_type(clean_path)
             content_blocks.append({
                 "type": "image_url",
@@ -406,25 +473,43 @@ def read_file_slice(
     tail_mode: bool = False,
     max_chars: int = 50000
 ) -> tuple[str, int, int, int, bool]:
-    """Reads a bounded slice of a text file, reporting exact line numbers and coverage.
+    """Streams a bounded slice of a text file without loading the whole file into memory.
     Returns: (content, line_start_idx, line_end_idx, total_lines, is_partial)
     """
+    from collections import deque
+
     file_size = os.path.getsize(filepath)
     if file_size == 0:
         return "", 0, 0, 0, False
 
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        all_lines = f.readlines()
-
-    total_lines = len(all_lines)
-    if total_lines == 0:
-        return "", 0, 0, 0, False
+    stream_count_cap = 5 * 1024 * 1024
+    total_lines = 0
 
     if tail_mode:
-        candidate_lines = all_lines[-max_lines:] if (max_lines and max_lines > 0) else all_lines
+        if max_lines and max_lines > 0:
+            tail_q = deque(maxlen=max_lines)
+            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    total_lines += 1
+                    tail_q.append(line)
+        else:
+            tail_q = deque()
+            q_chars = 0
+            buf_limit = max(max_chars * 2, 100000)
+            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    total_lines += 1
+                    tail_q.append(line)
+                    q_chars += len(line)
+                    while len(tail_q) > 1 and q_chars > buf_limit:
+                        q_chars -= len(tail_q.popleft())
+
+        if total_lines == 0:
+            return "", 0, 0, 0, False
+
         selected = []
         chars = 0
-        for line in reversed(candidate_lines):
+        for line in reversed(tail_q):
             if chars + len(line) > max_chars and selected:
                 break
             selected.append(line)
@@ -433,33 +518,48 @@ def read_file_slice(
         start_idx = total_lines - len(selected) + 1
         end_idx = total_lines
         content = "".join(selected)
-    elif start_line > 1 or (max_lines is not None and max_lines > 0):
-        s_idx = max(0, start_line - 1)
-        e_idx = s_idx + max_lines if (max_lines and max_lines > 0) else total_lines
-        candidate_lines = all_lines[s_idx:e_idx]
-        selected = []
-        chars = 0
-        for line in candidate_lines:
+        return content, start_idx, end_idx, total_lines, (start_idx > 1 or end_idx < total_lines)
+
+    s_line = max(1, int(start_line or 1))
+    has_line_cap = max_lines is not None and max_lines > 0
+    selected = []
+    chars = 0
+    has_more = False
+    stopped_early = False
+
+    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            total_lines += 1
+            if total_lines < s_line:
+                continue
+            if has_line_cap and len(selected) >= max_lines:
+                has_more = True
+                stopped_early = True
+                break
             if chars + len(line) > max_chars and selected:
+                has_more = True
+                stopped_early = True
                 break
             selected.append(line)
             chars += len(line)
-        start_idx = s_idx + 1
-        end_idx = s_idx + len(selected)
-        content = "".join(selected)
+
+        if stopped_early and file_size <= stream_count_cap:
+            for _ in f:
+                total_lines += 1
+
+    if total_lines == 0:
+        return "", 0, 0, 0, False
+
+    if not selected:
+        start_idx = min(s_line, total_lines + 1)
+        end_idx = start_idx - 1
+        content = ""
     else:
-        selected = []
-        chars = 0
-        for line in all_lines:
-            if chars + len(line) > max_chars and selected:
-                break
-            selected.append(line)
-            chars += len(line)
-        start_idx = 1
-        end_idx = len(selected)
+        start_idx = s_line
+        end_idx = s_line + len(selected) - 1
         content = "".join(selected)
 
-    is_partial = (start_idx > 1 or end_idx < total_lines)
+    is_partial = (start_idx > 1 or end_idx < total_lines or has_more)
     return content, start_idx, end_idx, total_lines, is_partial
 
 
@@ -469,10 +569,12 @@ def filter_file_lines(
     context_lines: int = 2,
     max_chars: int = 250000
 ) -> tuple[str, int, int, int, bool]:
-    """Scans a file using regex/keyword matching and extracts matching lines 
-    along with surrounding context lines. Merges contiguous/overlapping windows.
+    """Streams a file using regex/keyword matching and extracts matching lines
+    along with surrounding context lines without materializing the full file in RAM.
     Returns: (formatted_content, total_matches, included_matches, total_lines, is_partial)
     """
+    from collections import deque
+
     file_size = os.path.getsize(filepath)
     if file_size == 0:
         return "", 0, 0, 0, False
@@ -482,48 +584,81 @@ def filter_file_lines(
     except re.error:
         regex = re.compile(re.escape(pattern), re.IGNORECASE)
 
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        all_lines = f.readlines()
-
-    total_lines = len(all_lines)
-    if total_lines == 0:
-        return "", 0, 0, 0, False
-
-    match_indices = [idx + 1 for idx, l in enumerate(all_lines) if regex.search(l)]
-    total_matches = len(match_indices)
-    if total_matches == 0:
-        return f"[NO MATCHES: Filter pattern '{pattern}' found 0 occurrences across {total_lines:,} total lines.]", 0, 0, total_lines, False
-
-    intervals = []
-    for m_idx in match_indices:
-        start = max(1, m_idx - context_lines)
-        end = min(total_lines, m_idx + context_lines)
-        if intervals and start <= intervals[-1][1] + 1:
-            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
-        else:
-            intervals.append((start, end))
-
-    blocks = []
-    current_chars = 0
+    ctx_n = max(0, int(context_lines or 0))
+    pre_buf = deque(maxlen=ctx_n) if ctx_n > 0 else None
+    total_lines = 0
+    total_matches = 0
     included_matches = 0
+    current_chars = 0
     is_partial = False
+    blocks = []
 
-    for (start, end) in intervals:
-        interval_matches = [m for m in match_indices if start <= m <= end]
-        lines_text = []
-        for l_no in range(start, end + 1):
-            prefix = ">>>" if l_no in match_indices else "   "
-            lines_text.append(f"{prefix} {l_no:6d} | {all_lines[l_no - 1]}")
-        block_str = f"--- [Lines {start}–{end}] ---\n" + "".join(lines_text)
+    blk_start = None
+    blk_end = 0
+    blk_lines = []
+    blk_matches = 0
+    post_remaining = 0
+
+    def _flush_block():
+        nonlocal current_chars, included_matches, is_partial
+        nonlocal blk_start, blk_end, blk_lines, blk_matches
+        if blk_start is None:
+            return
+        block_str = f"--- [Lines {blk_start}–{blk_end}] ---\n" + "".join(blk_lines)
         if current_chars + len(block_str) > max_chars and blocks:
             is_partial = True
-            break
-        blocks.append(block_str)
-        current_chars += len(block_str)
-        included_matches += len(interval_matches)
+        elif not is_partial:
+            blocks.append(block_str)
+            current_chars += len(block_str)
+            included_matches += blk_matches
+        blk_start = None
+        blk_end = 0
+        blk_lines = []
+        blk_matches = 0
 
-    if len(intervals) > len(blocks):
-        is_partial = True
+    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            total_lines += 1
+            is_match = bool(regex.search(line))
+            if is_match:
+                total_matches += 1
+                win_start = max(1, total_lines - ctx_n)
+                if blk_start is not None and win_start <= blk_end + 1:
+                    if pre_buf:
+                        for p_no, p_line in pre_buf:
+                            if p_no > blk_end:
+                                blk_lines.append(f"    {p_no:6d} | {p_line}")
+                                blk_end = p_no
+                else:
+                    _flush_block()
+                    if is_partial:
+                        continue
+                    blk_start = win_start
+                    blk_lines = []
+                    blk_matches = 0
+                    if pre_buf:
+                        for p_no, p_line in pre_buf:
+                            if p_no >= win_start:
+                                blk_lines.append(f"    {p_no:6d} | {p_line}")
+                    blk_end = total_lines - 1
+                if not is_partial:
+                    blk_lines.append(f">>> {total_lines:6d} | {line}")
+                    blk_end = total_lines
+                    blk_matches += 1
+                    post_remaining = ctx_n
+            elif post_remaining > 0 and blk_start is not None and not is_partial:
+                blk_lines.append(f"    {total_lines:6d} | {line}")
+                blk_end = total_lines
+                post_remaining -= 1
+            if pre_buf is not None:
+                pre_buf.append((total_lines, line))
+
+    _flush_block()
+
+    if total_lines == 0:
+        return "", 0, 0, 0, False
+    if total_matches == 0:
+        return f"[NO MATCHES: Filter pattern '{pattern}' found 0 occurrences across {total_lines:,} total lines.]", 0, 0, total_lines, False
 
     content = "\n\n".join(blocks)
     return content, total_matches, included_matches, total_lines, is_partial
@@ -586,8 +721,16 @@ def gather_agent_context(filepaths: list[str] = None, max_chars_per_file: int = 
 
 
 # --- MCP TOOLS ---
-@mcp.tool()
-def view_tool_registry(category: str = None, detailed: bool = False) -> str:
+@mcp.tool(
+    annotations={
+        "title": "View Custom Tool Registry",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
+def view_tool_registry(category: Optional[str] = None, detailed: bool = False) -> str:
     """Views the custom tools registry. 
     - Pass NO arguments to see top-level categories. 
     - Pass a category string to see tools in that category (returns path, language, description, and exists status).
@@ -618,8 +761,16 @@ def view_tool_registry(category: str = None, detailed: bool = False) -> str:
             return f"Category '{category}' not found. Available categories are: {list(registry.keys())}"
 
 
-@mcp.tool()
-def manage_plan(action: str, content: str = None) -> str:
+@mcp.tool(
+    annotations={
+        "title": "Manage Master Project Plan",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
+def manage_plan(action: str, content: Optional[str] = None) -> str:
     """Reads or completely overwrites the Master Project Plan.
     'action' must be 'read' or 'write'.
     If action is 'write', you MUST provide the full, updated markdown text in 'content'.
@@ -653,8 +804,16 @@ def manage_plan(action: str, content: str = None) -> str:
     else:
         return f"Error: Invalid action '{action}'. Valid actions are 'read' and 'write'."
 
-@mcp.tool()
-async def consult_adviser(current_plan: str, encountered_problems: str, context_filepaths: list[str] = None) -> str:
+@mcp.tool(
+    annotations={
+        "title": "Consult Strategic Adviser AI",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    }
+)
+async def consult_adviser(current_plan: str, encountered_problems: str, context_filepaths: Optional[list[str]] = None) -> str:
     """Consults the Senior Adviser AI for strategic guidance.
     Pass your current plan and a detailed description of the problems or bottlenecks you are facing.
     The Adviser will review your available tools and memories and return a strategic document.
@@ -674,12 +833,13 @@ async def consult_adviser(current_plan: str, encountered_problems: str, context_
         f"--- ENCOUNTERED PROBLEMS & REQUEST FOR ADVICE ---\n{encountered_problems}"
     )
 
-    api_args = adviser_profile["api_params"].copy()
-    api_args["model"] = adviser_profile["model"]
-    api_args["messages"] = [
-        {"role": "system", "content": config.SYSTEM_PROMPTS["adviser"]},
-        {"role": "user", "content": user_prompt}
-    ]
+    api_args = _build_api_args(
+        adviser_profile,
+        [
+            {"role": "system", "content": config.SYSTEM_PROMPTS["adviser"]},
+            {"role": "user", "content": user_prompt}
+        ],
+    )
     
     # --- DYNAMIC PAYLOAD CHECKER ---
     max_context = adviser_profile.get("context_window", config.MAX_CONTEXT_TOKENS)
@@ -698,15 +858,15 @@ async def consult_adviser(current_plan: str, encountered_problems: str, context_
     try:
         # 4. Await the LLM response using the dedicated ADVISER client
         response = await adviser_client.chat.completions.create(**api_args)
-        adviser_thinking, advice_text = extract_thinking_and_content(response.choices[0].message)
+        adviser_thinking, advice_text = extract_thinking_and_content(_first_choice(response, "Adviser").message)
         
         # Log token usage with fallback
         tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else get_payload_tokens(api_args["messages"])
         tokens_out = response.usage.completion_tokens if (response.usage and response.usage.completion_tokens) else (len(tokenizer.encode(advice_text)) if tokenizer else len(advice_text) // 4)
-        thinking_tokens = getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
+        thinking_tokens = (getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
         if thinking_tokens == 0 and adviser_thinking:
             thinking_tokens = len(adviser_thinking) // 4
-        config.log_token_usage(STATE_DIR, "adviser", tokens_in, tokens_out, thinking_tokens)
+        await _log_token_usage_async("adviser", tokens_in, tokens_out, thinking_tokens)
         
         # 5. Format the filename to start with the date (e.g., 20260503_204530_advice.md)
         os.makedirs(REPORTS_DIR, exist_ok=True)
@@ -751,7 +911,15 @@ async def consult_adviser(current_plan: str, encountered_problems: str, context_
         return f"Failed to consult the adviser. Error: {str(e)}{trace_note}"
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Fast Decision Ruling",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
 async def fast_decision(
     instructions: str,
     decision_type: str = "choice",
@@ -761,7 +929,7 @@ async def fast_decision(
     image_filepaths: list[str] | None = None,
     custom_questions: dict[str, Any] | None = None
 ) -> str:
-    """Queries The Decider (clef-flash decision model via Ollama /v1/systemone) for rapid non-autoregressive rulings.
+    """Queries The Decider (e.g. d3:4b / clef-flash decision model via Ollama /v1/systemone) for rapid non-autoregressive rulings.
     Use this tool when you need an immediate single-step judgment, branch routing, hypothesis check, or safety gate without multi-turn generation lag.
 
     Parameters:
@@ -793,6 +961,7 @@ async def fast_decision(
 
     # 2. Process images if any
     images_payload = []
+    max_decider_image_bytes = 10 * 1024 * 1024
     if image_filepaths:
         allowed_roots = [d for d in [WORKSPACE_DIR, "/app/workspace", "/app/host_input", "/app"] if os.path.exists(d)]
         for img_path in image_filepaths:
@@ -802,14 +971,60 @@ async def fast_decision(
                 continue
             if os.path.exists(clean_path):
                 try:
+                    img_size = os.path.getsize(clean_path)
+                    if img_size > max_decider_image_bytes:
+                        logger.warning(f"Skipped oversized image in fast_decision ({img_size} bytes > 10 MB): {clean_path}")
+                        continue
                     with open(clean_path, "rb") as img_f:
                         images_payload.append(base64.b64encode(img_f.read()).decode("utf-8"))
                 except Exception as img_err:
                     logger.warning(f"Failed to read image {clean_path}: {img_err}")
 
+    def _sort_criteria_items(crit_dict: dict) -> list[str]:
+        def _key_fn(item):
+            k_str = str(item[0]).strip()
+            try:
+                return (0, float(k_str), k_str)
+            except ValueError:
+                return (1, 0.0, k_str)
+        return [str(v) for _, v in sorted(crit_dict.items(), key=_key_fn)]
+
     # 3. Formulate questions payload
     if custom_questions and isinstance(custom_questions, dict):
-        questions_payload = custom_questions
+        questions_payload = {}
+        for q_key, raw_q in custom_questions.items():
+            if not isinstance(raw_q, dict):
+                continue
+            q_copy = dict(raw_q)
+            raw_t = str(q_copy.pop("decision_type", None) or q_copy.get("type", "choice")).lower().strip()
+            if instructions and "instructions" not in q_copy:
+                q_copy["instructions"] = instructions
+            raw_crit = q_copy.get("criteria", q_copy.pop("options", q_copy.pop("levels", None)))
+            if raw_t in ["boolean", "bool", "noul"]:
+                q_copy["type"] = "noul"
+                if isinstance(raw_crit, dict) and raw_crit:
+                    q_copy["criteria"] = {str(k): str(v) for k, v in raw_crit.items()}
+                elif isinstance(raw_crit, list) and len(raw_crit) == 2:
+                    q_copy["criteria"] = {"true": str(raw_crit[0]), "false": str(raw_crit[1])}
+            elif raw_t in ["score", "rating"]:
+                q_copy["type"] = "score"
+                if isinstance(raw_crit, list) and raw_crit:
+                    q_copy["criteria"] = [str(x) for x in raw_crit]
+                elif isinstance(raw_crit, dict) and raw_crit:
+                    q_copy["criteria"] = _sort_criteria_items(raw_crit)
+                else:
+                    q_copy["criteria"] = ["Very Low", "Low", "Medium", "High", "Critical"]
+            else:
+                q_copy["type"] = "choice"
+                if isinstance(raw_crit, list) and raw_crit:
+                    q_copy["criteria"] = {str(opt): None for opt in raw_crit}
+                elif isinstance(raw_crit, dict) and raw_crit:
+                    q_copy["criteria"] = {str(k): (str(v) if v is not None else None) for k, v in raw_crit.items()}
+                else:
+                    q_copy["criteria"] = {"yes": None, "no": None}
+            questions_payload[str(q_key)] = q_copy
+        if not questions_payload:
+            return "SYSTEM ERROR: 'custom_questions' contained no valid question objects."
     else:
         q_type = str(decision_type).lower().strip()
         if q_type in ["boolean", "bool", "noul"]:
@@ -823,7 +1038,7 @@ async def fast_decision(
             if isinstance(options, list) and options:
                 criteria = [str(x) for x in options]
             elif isinstance(options, dict) and options:
-                criteria = [str(v) for _, v in sorted(options.items())]
+                criteria = _sort_criteria_items(options)
             else:
                 criteria = ["Very Low", "Low", "Medium", "High", "Critical"]
             questions_payload = {
@@ -901,7 +1116,7 @@ async def fast_decision(
     in_tokens = usage.get("input_tokens", 0)
     out_tokens = usage.get("output_tokens", 0)
     if in_tokens > 0 or out_tokens > 0:
-        config.log_token_usage(STATE_DIR, "decider", in_tokens, out_tokens, 0)
+        await _log_token_usage_async("decider", in_tokens, out_tokens, 0)
     logger.info(f"[fast_decision] Evaluated {len(questions_payload)} question(s) via '{model_name}' ({in_tokens} in, {out_tokens} out)")
 
     # 7. Format clean report for the Brain and subagent logger
@@ -954,7 +1169,291 @@ async def fast_decision(
     return result_msg
 
 
-def resolve_auxiliary_endpoint(endpoint_name_or_url: str = None, api_key: str = None, timeout_seconds: float = 300.0) -> tuple[str, str, float]:
+# Dangerous OS/admin and unauthenticated host ports blocked for direct or auxiliary HTTP calls
+BLOCKED_HOST_PORTS = {
+    21,     # FTP
+    22,     # SSH
+    23,     # Telnet
+    25,     # SMTP
+    111,    # rpcbind
+    135,    # MSRPC
+    137, 138, 139, 445,  # NetBIOS / SMB
+    2049,   # NFS
+    2375, 2376,          # Unauthenticated/TLS Docker/Podman daemon API
+    3389,   # RDP
+    5985, 5986,          # WinRM
+    21049,  # Unauthenticated ChimeraX REST API (must go through cx_* MCP bridge)
+}
+
+HOST_ALIASES = {
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "host.containers.internal",
+    "host.wsl.internal",
+    "host.docker.internal",
+}
+
+
+def _unwrap_ip(ip_o):
+    """Unwraps IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) to IPv4 for uniform SSRF checks."""
+    if isinstance(ip_o, ipaddress.IPv6Address) and ip_o.ipv4_mapped is not None:
+        return ip_o.ipv4_mapped
+    return ip_o
+
+
+def _is_non_global_or_internal_ip(ip_o) -> bool:
+    """Returns True if IP (or its mapped IPv4) is link-local, loopback, private, CGNAT, reserved, unspecified, or multicast."""
+    ip_u = _unwrap_ip(ip_o)
+    return bool(
+        str(ip_u) == "169.254.169.254"
+        or ip_u.is_link_local
+        or ip_u.is_loopback
+        or ip_u.is_private
+        or ip_u.is_reserved
+        or ip_u.is_unspecified
+        or ip_u.is_multicast
+        or (not ip_u.is_global)
+    )
+
+
+async def validate_outbound_endpoint(
+    url: str,
+    is_redirect: bool = False,
+    initial_was_external: bool = False
+) -> tuple[bool, str, str]:
+    """Validates an outbound URL for scheme safety, blocked/whitelisted host ports, DNS/numeric IP
+    encoding SSRF (127.1, decimal/hex/octal, ::ffff:127.0.0.1), cloud metadata SSRF, and redirect rebinding.
+    Returns (is_valid, normalized_url, error_message).
+    """
+    if not url or not isinstance(url, str):
+        return False, "", "SYSTEM ERROR: The 'url' parameter must be a non-empty string."
+
+    raw_url = url.strip()
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+    except Exception as exc:
+        return False, raw_url, f"SYSTEM ERROR: Malformed URL '{raw_url}': {exc}"
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False, raw_url, f"SYSTEM ERROR: Unsupported URL scheme '{scheme or 'none'}'. Only 'http' and 'https' are permitted."
+
+    hostname = (parsed.hostname or "").lower().strip("[]").rstrip(".")
+    if not hostname:
+        return False, raw_url, f"SYSTEM ERROR: URL '{raw_url}' is missing a valid hostname."
+
+    port = parsed.port
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+
+    is_explicit_host_alias = hostname in HOST_ALIASES
+
+    # Check direct IP literal properties first (unwrapping IPv4-mapped IPv6)
+    ip_obj = None
+    try:
+        ip_obj = _unwrap_ip(ipaddress.ip_address(hostname))
+    except ValueError:
+        pass
+
+    if ip_obj is not None:
+        if ip_obj.is_link_local or str(ip_obj) == "169.254.169.254":
+            return False, raw_url, f"SYSTEM ERROR: Access to link-local / cloud metadata address ({hostname}) is blocked for security."
+
+    # Resolve non-alias hostnames / numeric encodings off the async event loop
+    resolved_ips = []
+    if not is_explicit_host_alias:
+        if ip_obj is not None:
+            resolved_ips = [ip_obj]
+        else:
+            try:
+                addr_info = await asyncio.to_thread(socket.getaddrinfo, hostname, effective_port, type=socket.SOCK_STREAM)
+            except socket.gaierror as gai_err:
+                return False, raw_url, f"SYSTEM ERROR: DNS resolution failed for '{hostname}': {gai_err}"
+            for _, _, _, _, sockaddr in addr_info:
+                try:
+                    raw_ip = sockaddr[0].split("%", 1)[0]
+                    resolved_ips.append(_unwrap_ip(ipaddress.ip_address(raw_ip)))
+                except ValueError:
+                    continue
+            if not resolved_ips:
+                return False, raw_url, f"SYSTEM ERROR: Could not resolve '{hostname}' to any valid IP address."
+
+        for r_ip in resolved_ips:
+            if r_ip.is_link_local or str(r_ip) == "169.254.169.254":
+                return False, raw_url, f"SYSTEM ERROR: Access to link-local / cloud metadata address ({hostname} -> {r_ip}) is blocked for security."
+            if _is_non_global_or_internal_ip(r_ip):
+                return (
+                    False,
+                    raw_url,
+                    f"SYSTEM ERROR: Target '{hostname}' (resolves to non-global/internal IP '{r_ip}') is blocked by SSRF protection. "
+                    f"To reach a whitelisted host service, target 'http://host.containers.internal:<whitelisted_port>' directly."
+                )
+
+    is_host_target = is_explicit_host_alias
+
+    # Prevent external-to-internal SSRF via HTTP redirects
+    if is_redirect and initial_was_external and is_host_target:
+        return (
+            False,
+            raw_url,
+            f"SYSTEM ERROR: Redirect from an external URL to internal/host address '{hostname}' is blocked for security (SSRF protection)."
+        )
+
+    if is_host_target:
+        if effective_port == 21049:
+            return (
+                False,
+                raw_url,
+                "SYSTEM ERROR: Direct REST calls to the unauthenticated ChimeraX port (21049) are blocked for security. Use the 'cx_*' MCP tools via the ChimeraX FastMCP bridge instead."
+            )
+        if effective_port in BLOCKED_HOST_PORTS:
+            return (
+                False,
+                raw_url,
+                f"SYSTEM ERROR: Outbound connections to restricted host service port {effective_port} on '{hostname}' are blocked for security."
+            )
+        whitelisted_ports = {
+            int(p) for p in getattr(config, "WHITELISTED_HOST_PORTS", [4000, 64165, 64100, 3000])
+            if isinstance(p, (int, str)) and str(p).isdigit()
+        }
+        if effective_port not in whitelisted_ports:
+            return (
+                False,
+                raw_url,
+                f"SYSTEM ERROR: Outbound connections to host port {effective_port} on '{hostname}' are not whitelisted. "
+                f"Permitted host ports in llm_config.py (WHITELISTED_HOST_PORTS): {sorted(whitelisted_ports)}."
+            )
+
+    # Map localhost / 127.0.0.1 to host.containers.internal on direct requests
+    netloc = parsed.netloc
+    if not is_redirect:
+        if hostname == "localhost" and netloc.lower().rstrip(".") in ("localhost", f"localhost:{port}"):
+            netloc = f"host.containers.internal:{port}" if port is not None else "host.containers.internal"
+        elif hostname == "127.0.0.1":
+            netloc = f"host.containers.internal:{port}" if port is not None else "host.containers.internal"
+
+    clean_url = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+    return True, clean_url, ""
+
+
+def _make_redirect_hook(initial_was_external: bool):
+    """Returns an httpx response hook enforcing SSRF validation on every 3xx redirect hop."""
+    async def _validate_redirect_hook(resp: httpx.Response):
+        if resp.is_redirect and "location" in resp.headers:
+            next_url = str(resp.url.join(resp.headers["location"]))
+            ok, _, err = await validate_outbound_endpoint(
+                next_url,
+                is_redirect=True,
+                initial_was_external=initial_was_external,
+            )
+            if not ok:
+                raise RuntimeError(err)
+    return _validate_redirect_hook
+
+
+class _SSRFSafeNetworkBackend(httpcore.AnyIOBackend):
+    """Custom httpcore network backend that pins resolved public IPs at connect time
+    to prevent DNS-rebinding TOCTOU while enforcing WHITELISTED_HOST_PORTS for host aliases."""
+
+    def __init__(self, block_host_targets: bool = False):
+        super().__init__()
+        self._block_host_targets = block_host_targets
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: Optional[float] = None,
+        local_address: Optional[str] = None,
+        socket_options=None,
+    ):
+        clean_host = (host or "").lower().strip("[]").rstrip(".")
+        if clean_host in HOST_ALIASES:
+            if self._block_host_targets:
+                raise httpcore.ConnectError(
+                    f"SSRF block: external request cannot connect to internal/host alias '{host}'."
+                )
+            whitelisted_ports = {
+                int(p) for p in getattr(config, "WHITELISTED_HOST_PORTS", [4000, 64165, 64100, 3000])
+                if isinstance(p, (int, str)) and str(p).isdigit()
+            }
+            if port == 21049 or port in BLOCKED_HOST_PORTS or port not in whitelisted_ports:
+                raise httpcore.ConnectError(
+                    f"SSRF block: host port {port} on '{host}' is not permitted."
+                )
+            return await super().connect_tcp(
+                host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        ip_obj = None
+        try:
+            ip_obj = _unwrap_ip(ipaddress.ip_address(clean_host))
+        except ValueError:
+            ip_obj = None
+
+        if ip_obj is not None:
+            resolved_ips = [ip_obj]
+        else:
+            try:
+                addr_info = await asyncio.to_thread(
+                    socket.getaddrinfo, clean_host, port, type=socket.SOCK_STREAM
+                )
+            except socket.gaierror as gai_err:
+                raise httpcore.ConnectError(f"DNS resolution failed for '{host}': {gai_err}") from gai_err
+            resolved_ips = []
+            for _, _, _, _, sockaddr in addr_info:
+                try:
+                    raw_ip = sockaddr[0].split("%", 1)[0]
+                    resolved_ips.append(_unwrap_ip(ipaddress.ip_address(raw_ip)))
+                except ValueError:
+                    continue
+            if not resolved_ips:
+                raise httpcore.ConnectError(f"Could not resolve '{host}' to any valid IP address.")
+
+        unique_ips = []
+        seen_ip_strs = set()
+        for r_ip in resolved_ips:
+            if _is_non_global_or_internal_ip(r_ip):
+                raise httpcore.ConnectError(
+                    f"SSRF block: target '{host}' resolved to non-global/internal IP '{r_ip}'."
+                )
+            ip_key = str(r_ip)
+            if ip_key not in seen_ip_strs:
+                seen_ip_strs.add(ip_key)
+                unique_ips.append(r_ip)
+
+        # Prefer IPv4 first for slirp4netns containers without IPv6 routing, falling back cleanly
+        ordered_ips = [ip for ip in unique_ips if ip.version == 4] + [ip for ip in unique_ips if ip.version == 6]
+        last_err = None
+        for r_ip in ordered_ips:
+            try:
+                # Connect directly to the validated IP (SNI stays bound to self._origin.host in httpcore)
+                return await super().connect_tcp(
+                    str(r_ip),
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (OSError, httpcore.ConnectError, httpcore.ConnectTimeout) as conn_err:
+                last_err = conn_err
+                continue
+        raise httpcore.ConnectError(f"Connection failed for validated IPs of '{host}': {last_err}")
+
+
+def _make_ssrf_safe_transport(initial_was_external: bool = False) -> httpx.AsyncHTTPTransport:
+    """Builds an AsyncHTTPTransport pinned with _SSRFSafeNetworkBackend."""
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool._network_backend = _SSRFSafeNetworkBackend(block_host_targets=initial_was_external)
+    return transport
+
+
+async def resolve_auxiliary_endpoint(endpoint_name_or_url: str = None, api_key: str = None, timeout_seconds: float = 300.0) -> tuple[str, str, float]:
     """Resolves an endpoint name or URL to a concrete base_url, API key, and clamped timeout."""
     presets = getattr(config, "AUXILIARY_ENDPOINTS", {})
     default_name = getattr(config, "DEFAULT_AUXILIARY_ENDPOINT", "ollama")
@@ -973,18 +1472,12 @@ def resolve_auxiliary_endpoint(endpoint_name_or_url: str = None, api_key: str = 
         if not target_key:
             target_key = preset.get("default_api_key", "sk-sandbox-fake-key")
     else:
-        # Treat as custom URL
+        # Treat as custom URL and validate against blocked ports/schemes
         raw_url = endpoint_name_or_url.strip()
-        try:
-            parsed = urllib.parse.urlparse(raw_url)
-            netloc = parsed.netloc
-            if netloc.startswith("localhost:") or netloc == "localhost":
-                netloc = netloc.replace("localhost", "host.containers.internal", 1)
-            elif netloc.startswith("127.0.0.1:") or netloc == "127.0.0.1":
-                netloc = netloc.replace("127.0.0.1", "host.containers.internal", 1)
-            target_url = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
-        except Exception:
-            target_url = raw_url
+        is_valid, clean_target, err_msg = await validate_outbound_endpoint(raw_url)
+        if not is_valid:
+            raise ValueError(err_msg)
+        target_url = clean_target
         if not target_key:
             target_key = presets.get(default_name, {}).get("default_api_key", "sk-sandbox-fake-key")
             
@@ -998,29 +1491,37 @@ def resolve_auxiliary_endpoint(endpoint_name_or_url: str = None, api_key: str = 
     return target_url, target_key or "sk-sandbox-fake-key", timeout_val
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Query Auxiliary LLM",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
 async def query_auxiliary_llm(
     action: str,
-    endpoint: str = None,
-    model: str = None,
+    endpoint: Optional[str] = None,
+    model: Optional[str] = None,
     system_prompt: str = "You are a helpful AI assistant.",
     user_prompt: str = "",
-    api_key: str = None,
+    api_key: Optional[str] = None,
     temperature: float = 0.7,
     top_p: float = 1.0,
     max_tokens: int = 32768,
     timeout_seconds: float = 300.0,
-    reasoning_effort: str = None,
-    response_format: str = None,
+    reasoning_effort: Optional[str] = None,
+    response_format: Optional[str] = None,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
-    stop: list[str] = None,
-    seed: int = None,
-    extra_body: dict = None,
-    extra_headers: dict = None,
-    context_filepaths: list[str] = None,
-    media_filepaths: list[str] = None,
-    output_filepath: str = None
+    stop: Optional[list[str]] = None,
+    seed: Optional[int] = None,
+    extra_body: Optional[dict] = None,
+    extra_headers: Optional[dict] = None,
+    context_filepaths: Optional[list[str]] = None,
+    media_filepaths: Optional[list[str]] = None,
+    output_filepath: Optional[str] = None
 ) -> str:
     """Auxiliary backup tool to query an external LLM endpoint for experiments, second opinions, or cloud models via LiteLLM.
     Use ONLY when primary specialized sub-agents (Coder, Analyst, Adviser, Decider, Architect) cannot perform the task.
@@ -1041,10 +1542,24 @@ async def query_auxiliary_llm(
         return "\n".join(lines)
 
     elif action == "list_models":
-        target_url, target_key, timeout_val = resolve_auxiliary_endpoint(endpoint, api_key, timeout_seconds)
         try:
-            client = AsyncOpenAI(base_url=target_url, api_key=target_key, timeout=timeout_val)
-            models_response = await client.models.list()
+            target_url, target_key, timeout_val = await resolve_auxiliary_endpoint(endpoint, api_key, timeout_seconds)
+        except ValueError as ve:
+            return str(ve)
+        init_host = (urllib.parse.urlparse(target_url).hostname or "").lower().strip("[]").rstrip(".")
+        init_external = init_host not in HOST_ALIASES
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout_val,
+                follow_redirects=True,
+                transport=_make_ssrf_safe_transport(init_external),
+                event_hooks={"response": [_make_redirect_hook(init_external)]},
+            ) as http_client:
+                client = AsyncOpenAI(base_url=target_url, api_key=target_key, timeout=timeout_val, http_client=http_client)
+                try:
+                    models_response = await client.models.list()
+                finally:
+                    await client.close()
             model_names = [m.id for m in models_response.data]
             return f"--- AVAILABLE MODELS AT '{target_url}' ---\n" + "\n".join(model_names)
         except Exception as e:
@@ -1068,7 +1583,10 @@ async def query_auxiliary_llm(
                 return f"SYSTEM ERROR: output_filepath '{output_filepath}' must be inside {OUTPUTS_DIR} or {SANDBOX_DIR}."
             os.makedirs(os.path.dirname(resolved_out), exist_ok=True)
 
-        target_url, target_key, timeout_val = resolve_auxiliary_endpoint(endpoint, api_key, timeout_seconds)
+        try:
+            target_url, target_key, timeout_val = await resolve_auxiliary_endpoint(endpoint, api_key, timeout_seconds)
+        except ValueError as ve:
+            return str(ve)
 
         effective_model = model.strip() if model else ""
 
@@ -1127,20 +1645,49 @@ async def query_auxiliary_llm(
         if config.VERBOSITY_MODE != "silent":
             sys.stderr.write(f"\n\033[93m[System: Sending prompt to Auxiliary LLM ({effective_model} at {target_url}) (~{payload_tokens} estimated tokens, timeout: {timeout_val:.0f}s)...\033[0m\n")
 
+        init_host = (urllib.parse.urlparse(target_url).hostname or "").lower().strip("[]").rstrip(".")
+        init_external = init_host not in HOST_ALIASES
         try:
-            client = AsyncOpenAI(base_url=target_url, api_key=target_key, timeout=timeout_val)
-            response = await client.chat.completions.create(**api_args)
-            thinking, content = extract_thinking_and_content(response.choices[0].message)
+            async with httpx.AsyncClient(
+                timeout=timeout_val,
+                follow_redirects=True,
+                transport=_make_ssrf_safe_transport(init_external),
+                event_hooks={"response": [_make_redirect_hook(init_external)]},
+            ) as http_client:
+                client = AsyncOpenAI(base_url=target_url, api_key=target_key, timeout=timeout_val, http_client=http_client)
+                try:
+                    try:
+                        response = await client.chat.completions.create(**api_args)
+                    except Exception as first_err:
+                        if "max_completion_tokens" in str(first_err) and "max_tokens" in api_args:
+                            retry_args = api_args.copy()
+                            retry_args["max_completion_tokens"] = retry_args.pop("max_tokens")
+                            try:
+                                response = await client.chat.completions.create(**retry_args)
+                            except Exception as second_err:
+                                low_err = str(second_err).lower()
+                                if "unsupported" in low_err and ("temperature" in low_err or "top_p" in low_err):
+                                    retry_args.pop("temperature", None)
+                                    retry_args.pop("top_p", None)
+                                    response = await client.chat.completions.create(**retry_args)
+                                else:
+                                    raise
+                        else:
+                            raise
+                finally:
+                    await client.close()
+            first_choice = _first_choice(response, f"Auxiliary LLM ({effective_model})")
+            thinking, content = extract_thinking_and_content(first_choice.message)
 
             # Log token usage with fallback
             tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else get_payload_tokens(api_args["messages"])
             tokens_out = response.usage.completion_tokens if (response.usage and response.usage.completion_tokens) else (len(tokenizer.encode(content)) if tokenizer else len(content) // 4)
-            thinking_tokens = getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
+            thinking_tokens = (getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
             if thinking_tokens == 0 and thinking:
                 thinking_tokens = len(thinking) // 4
-            config.log_token_usage(STATE_DIR, "auxiliary", tokens_in, tokens_out, thinking_tokens)
+            await _log_token_usage_async("auxiliary", tokens_in, tokens_out, thinking_tokens)
 
-            finish_reason = response.choices[0].finish_reason or "unknown"
+            finish_reason = first_choice.finish_reason or "unknown"
 
             saved_note = ""
             display_body = content
@@ -1185,18 +1732,26 @@ async def query_auxiliary_llm(
         return "Error: Invalid action. Must be 'list_endpoints', 'list_models', or 'chat'."
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Execute REST Call",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
 async def execute_rest_call(
     url: str,
     method: str = "POST",
-    request_filepath: str = None,
-    payload_json: dict = None,
-    response_filepath: str = None,
-    headers: dict = None,
-    extract_field: str = None,
+    request_filepath: Optional[str] = None,
+    payload_json: Optional[dict] = None,
+    response_filepath: Optional[str] = None,
+    headers: Optional[dict] = None,
+    extract_field: Optional[str] = None,
     timeout_seconds: int = 180,
-    files: dict[str, str] = None,
-    media_filepaths: list[str] = None
+    files: Optional[dict[str, str]] = None,
+    media_filepaths: Optional[list[str]] = None
 ) -> str:
     """Auxiliary escape hatch: Dispatches an arbitrary HTTP REST call to an external API, microservice, or local model.
     Use ONLY for ad-hoc HTTP queries or custom endpoints, NOT for routine agent orchestration.
@@ -1207,20 +1762,14 @@ async def execute_rest_call(
         return "SYSTEM ERROR: The 'url' parameter must be a non-empty string."
 
     method = method.strip().upper() if method and isinstance(method, str) else "POST"
-    
-    # Auto-resolve localhost/127.0.0.1 to host.containers.internal for Podman container networking
-    try:
-        parsed_url = urllib.parse.urlparse(url.strip())
-        if parsed_url.port == 21049 and (parsed_url.hostname or "").lower() in ("localhost", "127.0.0.1", "host.containers.internal", "host.wsl.internal", "host.docker.internal"):
-            return "SYSTEM ERROR: Direct REST calls to the unauthenticated ChimeraX port (21049) are blocked for security. Use the 'cx_*' MCP tools via the ChimeraX FastMCP bridge instead."
-        netloc = parsed_url.netloc
-        if netloc.startswith("localhost:") or netloc == "localhost":
-            netloc = netloc.replace("localhost", "host.containers.internal", 1)
-        elif netloc.startswith("127.0.0.1:") or netloc == "127.0.0.1":
-            netloc = netloc.replace("127.0.0.1", "host.containers.internal", 1)
-        clean_url = urllib.parse.urlunparse(parsed_url._replace(netloc=netloc))
-    except Exception:
-        clean_url = url.strip()
+
+    is_valid_url, clean_url, url_err = await validate_outbound_endpoint(url)
+    if not is_valid_url:
+        return url_err
+
+    parsed_initial = urllib.parse.urlparse(clean_url)
+    initial_host = (parsed_initial.hostname or "").lower().strip("[]").rstrip(".")
+    initial_was_external = initial_host not in HOST_ALIASES
 
     rest_calls_dir = os.path.join(STATE_DIR, "rest_calls")
     os.makedirs(rest_calls_dir, exist_ok=True)
@@ -1229,6 +1778,15 @@ async def execute_rest_call(
 
     allowed_roots = [d for d in [WORKSPACE_DIR, "/app/workspace", "/app/host_input", "/app"] if os.path.exists(d)]
     opened_files = {}
+
+    def _close_opened_files():
+        for file_entry in opened_files.values():
+            try:
+                file_entry[1].close()
+            except Exception:
+                pass
+        opened_files.clear()
+
     if files and isinstance(files, dict):
         for field_name, fpath in files.items():
             if not fpath or not isinstance(fpath, str):
@@ -1239,8 +1797,10 @@ async def execute_rest_call(
                 if os.path.exists(alt_f):
                     resolved_f = alt_f
                 else:
+                    _close_opened_files()
                     return f"SYSTEM ERROR: Upload file '{fpath}' for field '{field_name}' not found on disk."
             if allowed_roots and not any(os.path.commonpath([resolved_f, d]) == d for d in allowed_roots):
+                _close_opened_files()
                 return f"SYSTEM ERROR: Upload file '{fpath}' falls outside safe workspace boundaries."
             mime_t, _ = mimetypes.guess_type(resolved_f)
             fname = os.path.basename(resolved_f)
@@ -1248,6 +1808,7 @@ async def execute_rest_call(
                 fp = open(resolved_f, "rb")
                 opened_files[field_name] = (fname, fp, mime_t or "application/octet-stream")
             except Exception as fe:
+                _close_opened_files()
                 return f"SYSTEM ERROR: Could not open upload file '{fpath}': {str(fe)}"
 
     data_payload = None
@@ -1313,19 +1874,33 @@ async def execute_rest_call(
         req_headers.update(headers)
 
     if response_filepath:
-        resp_dest_path = os.path.abspath(response_filepath)
-        if not resp_dest_path.startswith(WORKSPACE_DIR):
-            resp_dest_path = os.path.abspath(os.path.join(WORKSPACE_DIR, response_filepath.lstrip("/")))
+        candidate_resp = response_filepath if os.path.isabs(response_filepath) else os.path.join(WORKSPACE_DIR, response_filepath.lstrip("/"))
+        resp_dest_path = os.path.realpath(candidate_resp)
+        real_ws = os.path.realpath(WORKSPACE_DIR)
+        if os.path.commonpath([resp_dest_path, real_ws]) != real_ws:
+            for file_entry in opened_files.values():
+                try: file_entry[1].close()
+                except Exception: pass
+            return f"SYSTEM ERROR: response_filepath '{response_filepath}' resolves outside safe workspace boundaries ({WORKSPACE_DIR})."
         os.makedirs(os.path.dirname(resp_dest_path), exist_ok=True)
     else:
         resp_dest_path = os.path.join(rest_calls_dir, f"resp_{timestamp}.json")
     latest_resp_path = os.path.join(rest_calls_dir, "latest_response.json")
 
-    timeout_val = float(timeout_seconds) if timeout_seconds else 180.0
+    try:
+        t_val = float(timeout_seconds) if timeout_seconds is not None else 180.0
+    except (ValueError, TypeError):
+        t_val = 180.0
+    timeout_val = min(max(1.0, t_val), 3600.0)
     start_time = time.perf_counter()
 
     try:
-        async with httpx.AsyncClient(timeout=timeout_val, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout_val,
+            follow_redirects=True,
+            transport=_make_ssrf_safe_transport(initial_was_external),
+            event_hooks={"response": [_make_redirect_hook(initial_was_external)]}
+        ) as client:
             req_kwargs = {"headers": req_headers}
             if opened_files:
                 req_kwargs["files"] = opened_files
@@ -1423,9 +1998,10 @@ async def execute_rest_call(
         usage = resp_json.get("usage") or {}
         t_in = usage.get("prompt_tokens") or resp_json.get("prompt_eval_count") or 0
         t_out = usage.get("completion_tokens") or resp_json.get("eval_count") or 0
-        t_think = getattr(usage, "completion_tokens_details", {}).get("reasoning_tokens", 0) if isinstance(usage, dict) else 0
+        details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+        t_think = (details.get("reasoning_tokens") or 0) if isinstance(details, dict) else 0
         if t_in > 0 or t_out > 0:
-            config.log_token_usage(STATE_DIR, "rest_call", t_in, t_out, t_think)
+            await _log_token_usage_async("rest_call", t_in, t_out, t_think)
             token_info = f"\nTokens: {t_in} prompt, {t_out} completion"
             if t_think:
                 token_info += f", {t_think} reasoning"
@@ -1457,29 +2033,38 @@ def _reconcile_bg_jobs() -> dict:
             if jid in _ACTIVE_BG_TASKS:
                 active_entry = _ACTIVE_BG_TASKS[jid]
                 proc = active_entry.get("process")
-                if proc is not None and proc.returncode is not None:
+                if active_entry.get("killed") or jinfo.get("status") == "killed":
+                    jinfo["status"] = "killed"
+                    if jinfo.get("exit_code") is None:
+                        jinfo["exit_code"] = -15
+                    if not jinfo.get("end_time"):
+                        jinfo["end_time"] = now_str
+                        jinfo["duration_seconds"] = round(now_ts - float(jinfo.get("start_epoch", now_ts)), 2)
+                elif proc is not None and proc.returncode is not None:
                     jinfo["status"] = "completed" if proc.returncode == 0 else "failed"
                     jinfo["exit_code"] = proc.returncode
                     jinfo["end_time"] = now_str
                     jinfo["duration_seconds"] = round(now_ts - float(jinfo.get("start_epoch", now_ts)), 2)
                 continue
-            # Not in _ACTIVE_BG_TASKS (e.g. checked across restart)
+            # Not in _ACTIVE_BG_TASKS (e.g. checked across container restart or still spawning)
+            same_boot = jinfo.get("container_boot_id") == _CONTAINER_BOOT_ID
+            within_spawn_grace = same_boot and (now_ts - float(jinfo.get("start_epoch", 0))) < 5.0
             if jinfo.get("type") == "bash":
-                pid = jinfo.get("pid")
-                alive = False
-                if pid:
-                    try:
-                        os.kill(int(pid), 0)
-                        alive = True
-                    except Exception:
-                        alive = False
-                if not alive:
-                    jinfo["status"] = "completed" if jinfo.get("exit_code", 0) == 0 else "failed"
-                    jinfo.setdefault("exit_code", 0)
-                    jinfo["end_time"] = now_str
-                    jinfo["duration_seconds"] = round(now_ts - float(jinfo.get("start_epoch", now_ts)), 2)
+                if within_spawn_grace and jinfo.get("pid") is None:
+                    continue
+                if jinfo.get("exit_code") is None:
+                    jinfo["status"] = "failed"
+                    jinfo["exit_code"] = -1
+                    jinfo["error"] = "Background bash process terminated (container/server restart)."
+                else:
+                    jinfo["status"] = "completed" if jinfo["exit_code"] == 0 else "failed"
+                jinfo["end_time"] = now_str
+                jinfo["duration_seconds"] = round(now_ts - float(jinfo.get("start_epoch", now_ts)), 2)
             else:
+                if within_spawn_grace:
+                    continue
                 jinfo["status"] = "failed"
+                jinfo["exit_code"] = jinfo.get("exit_code") if jinfo.get("exit_code") is not None else -1
                 jinfo["error"] = "Background sub-agent interrupted due to container restart."
                 jinfo["end_time"] = now_str
                 jinfo["duration_seconds"] = round(now_ts - float(jinfo.get("start_epoch", now_ts)), 2)
@@ -1489,15 +2074,17 @@ def _reconcile_bg_jobs() -> dict:
 
 
 def _read_log_tail(filepath: str, max_lines: int = 40, max_chars: int = 4000) -> str:
-    """Reads the last max_lines / max_chars from a background job log or trace file."""
+    """Streams the last max_lines / max_chars from a background job log or trace file."""
+    from collections import deque
+
     if not filepath or not os.path.exists(filepath):
         return "(no log output yet)"
     try:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+            lines = deque(f, maxlen=max(1, int(max_lines or 40)))
         if not lines:
             return "(empty log)"
-        tail = "".join(lines[-max_lines:])
+        tail = "".join(lines)
         if len(tail) > max_chars:
             tail = "... [truncated] ...\n" + tail[-max_chars:]
         return tail.strip() or "(empty log)"
@@ -1571,44 +2158,101 @@ async def _monitor_bash_job(job_id: str, process, log_fp, log_path: str, start_e
                 j["end_time"] = end_str
             return data
 
-        config.update_bg_jobs(STATE_DIR, _finish_mutator)
+        await _update_bg_jobs_async(_finish_mutator)
         logger.info(f"[bg_bash] {job_id} finished: status={final_status}, rc={exit_code}, duration={dur}s")
 
 
-@mcp.tool()
-async def execute_bash(command: str, timeout_seconds: int = 180, background: bool = False) -> str:
-    """Executes a bash command inside the isolated container (working directory defaults to '/app/workspace/sandbox'). 
-    - 'timeout_seconds': Defaults to 180 in foreground (up to 600), or defaults to 3600 (60 min, up to 36000 / 10h) when background=True.
-    - 'background': Defaults to False (synchronous). Set to True ONLY for long-running processes (>30-60s) or background servers/daemons while you perform parallel work (max 9 concurrent background bash jobs).
-    Do NOT use destructive commands! Move files to the archive folder instead.
-    DO NOT use this to author scripts or execute multi-line inline programs (use create_tool instead)."""
-    
-    # 1. Catch empty inputs or incorrect types immediately
-    if not command or not isinstance(command, str):
-        return 'SYSTEM ERROR: The "command" parameter must be a non-empty string. Example: command="ls -la"'
-
-    # 2. Block Destructive Commands (rm, unlink, -delete, git rm without --cached, variable indirection)
-    # Strip inline comments to avoid false-triggering on comment annotations
-    cmd_no_comments = re.sub(r'(?m)(^|\s+)#[^"\'\n]*$', '', command)
-
-    # Strip quoted string literals to inspect active unquoted shell syntax
+def _contains_destructive_bash_cmd(cmd_str: str, depth: int = 0) -> Optional[str]:
+    """Static Anti-Deletion check across pipelines, wrapper flags (env/timeout/nice/nohup), and bash/sh -c subshells."""
+    if not cmd_str or depth > 3:
+        return None
+    msg = "SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead."
+    cmd_no_comments = re.sub(r'(?m)(^|\s+)#[^"\'\n]*$', '', cmd_str)
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"', '""', cmd_no_comments)
     unquoted = re.sub(r"'[^'\\]*(?:\\.[^'\\]*)*'", "''", unquoted)
 
-    # Check for find -delete or find -exec rm / xargs rm
     if re.search(r'\bfind\b[^;&|\n]*\s+-delete\b', unquoted, re.IGNORECASE) or \
        re.search(r'\bfind\b[^;&|\n]*\s+-exec(?:dir)?\s+(?:/bin/|/usr/bin/)?(?:rm|unlink|shred|truncate)\b', unquoted, re.IGNORECASE) or \
        re.search(r'\bxargs\b[^;&|\n]*\s+(?:/bin/|/usr/bin/)?(?:rm|unlink|shred|truncate)\b', unquoted, re.IGNORECASE):
-        logger.warning(f"[execute_bash] Security block: destructive find/xargs deletion rejected: {command}")
-        return "SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead."
+        logger.warning(f"[execute_bash] Security block: destructive find/xargs deletion rejected: {cmd_str}")
+        return msg
 
-    # Check unquoted variable indirection assigning to rm / unlink / shred / truncate (e.g., R=rm, CMD=/bin/unlink)
     if re.search(r'\b[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*(?:/bin/|/usr/bin/)?(?:rm|unlink|shred|truncate)\b', unquoted, re.IGNORECASE):
-        logger.warning(f"[execute_bash] Security block: unquoted variable indirection to rm/unlink rejected: {command}")
-        return "SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead."
+        logger.warning(f"[execute_bash] Security block: unquoted variable indirection to rm/unlink rejected: {cmd_str}")
+        return msg
 
-    # Tokenize statements by unquoted shell operators (; && || | \n &)
-    statements = re.findall(r'(?:[^;&|\n"\']+|"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')+', command)
+    # Scan command substitutions $(...) and backticks outside single quotes
+    in_sq = False
+    in_dq = False
+    esc_c = False
+    pos = 0
+    clen = len(cmd_no_comments)
+    while pos < clen:
+        ch = cmd_no_comments[pos]
+        if esc_c:
+            esc_c = False
+            pos += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            pos += 1
+            continue
+        if ch == "\\":
+            esc_c = True
+            pos += 1
+            continue
+        if ch == '"':
+            in_dq = not in_dq
+            pos += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = True
+            pos += 1
+            continue
+        if ch == '$' and pos + 1 < clen and cmd_no_comments[pos + 1] == '(':
+            start_inner = pos + 2
+            sub_depth = 1
+            s_sq = False
+            s_dq = False
+            s_esc = False
+            q_pos = start_inner
+            while q_pos < clen and sub_depth > 0:
+                sc = cmd_no_comments[q_pos]
+                if s_esc:
+                    s_esc = False
+                elif s_sq:
+                    if sc == "'":
+                        s_sq = False
+                elif sc == "\\":
+                    s_esc = True
+                elif sc == '"':
+                    s_dq = not s_dq
+                elif sc == "'" and not s_dq:
+                    s_sq = True
+                elif not s_dq:
+                    if sc == '(':
+                        sub_depth += 1
+                    elif sc == ')':
+                        sub_depth -= 1
+                q_pos += 1
+            inner_cmd = cmd_no_comments[start_inner:q_pos - 1] if sub_depth == 0 else cmd_no_comments[start_inner:]
+            nested_err = _contains_destructive_bash_cmd(inner_cmd, depth + 1)
+            if nested_err:
+                return nested_err
+            pos = q_pos
+            continue
+        if ch == '`':
+            end_bt = cmd_no_comments.find('`', pos + 1)
+            if end_bt != -1:
+                nested_err = _contains_destructive_bash_cmd(cmd_no_comments[pos + 1:end_bt], depth + 1)
+                if nested_err:
+                    return nested_err
+                pos = end_bt + 1
+                continue
+        pos += 1
+
+    statements = re.findall(r'(?:[^;&|\n"\']+|"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')+', cmd_str)
     for raw_stmt in statements:
         raw_stmt = raw_stmt.strip()
         if not raw_stmt or raw_stmt.startswith('#'):
@@ -1623,37 +2267,179 @@ async def execute_bash(command: str, timeout_seconds: int = 180, background: boo
         idx = 0
         while idx < len(tokens):
             tok = tokens[idx]
-            # Check for variable assignment indirection (e.g., R="rm", CMD='unlink')
             if re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*=(?:/bin/|/usr/bin/)?(?:rm|unlink|shred|truncate)$', tok, re.IGNORECASE):
-                logger.warning(f"[execute_bash] Security block: variable indirection assignment rejected: {command}")
-                return "SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead."
+                logger.warning(f"[execute_bash] Security block: variable indirection assignment rejected: {cmd_str}")
+                return msg
 
-            # Skip benign variable assignments (e.g., VAR=hello cmd)
             if re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*=', tok):
                 idx += 1
                 continue
 
-            # Skip command prefixes
-            if tok in ('export', 'env', 'command', 'builtin', 'sudo'):
+            # Skip standalone shell redirections (e.g. >/dev/null /bin/rm or > /dev/null /bin/rm)
+            if tok in ('>', '>>', '<', '<<', '<<<', '>&', '<&', '<>', '1>', '1>>', '2>', '2>>', '&>', '&>>'):
+                idx += 2
+                continue
+            if re.match(r'^(?:\d*[<>]+|&>+)', tok):
                 idx += 1
                 continue
 
-            base_token = tok.split('/')[-1].lower()
+            clean_tok = tok.lstrip("({!")
+            if not clean_tok:
+                idx += 1
+                continue
+            base_token = clean_tok.split('/')[-1].lower()
 
-            # git rm check: only permit non-destructive index untracking with --cached
-            if base_token == 'git' and idx + 1 < len(tokens):
-                if tokens[idx + 1].lower() == 'rm':
-                    if '--cached' not in [t.lower() for t in tokens]:
-                        logger.warning(f"[execute_bash] Security block: git rm without --cached rejected: {command}")
-                        return "SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead."
+            if base_token in (
+                'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'for',
+                'case', 'esac', 'in', '{', '}', '(', ')', '!', 'coproc',
+                'nohup', 'setsid', 'builtin',
+            ):
+                idx += 1
+                continue
+
+            if base_token in ('command', 'export', 'exec'):
+                val_flags = {'-a'} if base_token == 'exec' else set()
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    cf = tokens[idx]
+                    idx += 1
+                    if cf == '--':
+                        break
+                    if cf in val_flags:
+                        idx += 1
+                continue
+
+            if base_token == 'eval':
+                eval_body = " ".join(tokens[idx + 1:])
+                nested_err = _contains_destructive_bash_cmd(eval_body, depth + 1)
+                if nested_err:
+                    return nested_err
+                break
+
+            if base_token == 'env':
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    ef = tokens[idx]
+                    idx += 1
+                    if ef == '--':
+                        break
+                    if ef in ('-u', '-C', '-S', '--unset', '--chdir', '--split-string'):
+                        idx += 1
+                continue
+
+            if base_token == 'timeout':
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    tf = tokens[idx]
+                    idx += 1
+                    if tf == '--':
+                        break
+                    if tf in ('-s', '-k', '--signal', '--kill-after'):
+                        idx += 1
+                if idx < len(tokens) and re.match(r'^\d+(?:\.\d+)?[smhd]?$', tokens[idx], re.IGNORECASE):
+                    idx += 1
+                continue
+
+            if base_token == 'nice':
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    nf = tokens[idx]
+                    idx += 1
+                    if nf == '--':
+                        break
+                    if nf in ('-n', '--adjustment'):
+                        idx += 1
+                continue
+
+            if base_token == 'stdbuf':
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    sf = tokens[idx]
+                    idx += 1
+                    if sf == '--':
+                        break
+                    if sf in ('-i', '-o', '-e'):
+                        idx += 1
+                continue
+
+            if base_token in ('time', 'sudo', 'ionice'):
+                val_flags = {'-u', '-g', '-C', '-h', '-p', '-r', '-t'} if base_token == 'sudo' else ({'-c', '-n', '-p', '-P', '-u'} if base_token == 'ionice' else set())
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    wf = tokens[idx]
+                    idx += 1
+                    if wf == '--':
+                        break
+                    if wf in val_flags:
+                        idx += 1
+                continue
+
+            if base_token in ('bash', 'sh', 'dash', 'zsh'):
+                s_idx = idx + 1
+                while s_idx < len(tokens):
+                    st = tokens[s_idx]
+                    if st == '-c' or (st.startswith('-') and not st.startswith('--') and 'c' in st[1:]):
+                        if s_idx + 1 < len(tokens):
+                            nested_err = _contains_destructive_bash_cmd(tokens[s_idx + 1], depth + 1)
+                            if nested_err:
+                                return nested_err
+                        break
+                    if not st.startswith('-'):
+                        break
+                    s_idx += 1
+                break
+
+            if base_token == 'git':
+                g_idx = idx + 1
+                value_flags = {'-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'}
+                while g_idx < len(tokens):
+                    g_tok = tokens[g_idx]
+                    if g_tok in value_flags:
+                        g_idx += 2
+                        continue
+                    if g_tok.startswith('-'):
+                        g_idx += 1
+                        continue
+                    if g_tok.lower() == 'rm':
+                        if '--cached' not in [t.lower() for t in tokens[g_idx:]]:
+                            logger.warning(f"[execute_bash] Security block: git rm without --cached rejected: {cmd_str}")
+                            return msg
+                    break
+                if g_idx < len(tokens) and tokens[g_idx].lower() == 'rm':
                     break
 
-            # Reject rm, unlink, shred, truncate as executable command binaries
             if base_token in ('rm', 'unlink', 'shred', 'truncate'):
-                logger.warning(f"[execute_bash] Security block: destructive binary '{base_token}' rejected: {command}")
-                return "SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead."
+                logger.warning(f"[execute_bash] Security block: destructive binary '{base_token}' rejected: {cmd_str}")
+                return msg
 
             break
+    return None
+
+
+@mcp.tool(
+    annotations={
+        "title": "Execute Sandboxed Bash Command",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
+async def execute_bash(command: str, timeout_seconds: Optional[int] = None, background: bool = False) -> str:
+    """Executes a bash command inside the isolated container (working directory defaults to '/app/workspace/sandbox'). 
+    - 'timeout_seconds': Defaults to 180 in foreground (up to 600), or defaults to 3600 (60 min, up to 36000 / 10h) when background=True.
+    - 'background': Defaults to False (synchronous). Set to True ONLY for long-running processes (>30-60s) or background servers/daemons while you perform parallel work (max 9 concurrent background bash jobs).
+    Do NOT use destructive commands! Move files to the archive folder instead.
+    DO NOT use this to author scripts or execute multi-line inline programs (use create_tool instead)."""
+    
+    # 1. Catch empty inputs or incorrect types immediately
+    if not command or not isinstance(command, str):
+        return 'SYSTEM ERROR: The "command" parameter must be a non-empty string. Example: command="ls -la"'
+
+    # 2. Block Destructive Commands (rm, unlink, -delete, git rm without --cached, variable indirection, bash -c, wrappers)
+    destructive_err = _contains_destructive_bash_cmd(command)
+    if destructive_err:
+        return destructive_err
 
     try:
         if not command.strip():
@@ -1661,93 +2447,118 @@ async def execute_bash(command: str, timeout_seconds: int = 180, background: boo
             return "SYSTEM ERROR: Empty command payload."
 
         current_env = os.environ.copy()
+        current_env.pop("SMRTK_HOST_GATEWAY_IP", None)
+        current_env.pop("SMRTK_PORT_BRIDGE_MAP", None)
         current_env["PYTHONPATH"] = f"/app/workspace/custom_packages:{current_env.get('PYTHONPATH', '')}"
+        current_env["PATH"] = f"{current_env.get('PATH', '')}:/app/workspace/tools:/app/workspace/tools/bin"
 
-        # Prepend runtime bash interceptor functions for rm, unlink, and truncate to guarantee defense-in-depth against variable indirection
+        # Prepend top-level bash interceptor functions without export -f so child tools (e.g. mafft) can clean their own temp dirs
         safe_bash_payload = (
             "rm() { echo 'SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead.' >&2; return 1; }; "
-            "export -f rm 2>/dev/null || true; "
             "unlink() { echo 'SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead.' >&2; return 1; }; "
-            "export -f unlink 2>/dev/null || true; "
+            "shred() { echo 'SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead.' >&2; return 1; }; "
             "truncate() { echo 'SYSTEM ERROR: Destructive commands (rm, unlink, shred, truncate, -delete, git rm without --cached) are blocked by Anti-Deletion Protocol. Move files to /app/workspace/archive instead.' >&2; return 1; }; "
-            "export -f truncate 2>/dev/null || true; "
             + command
         )
 
         # --- BACKGROUND EXECUTION BRANCH ---
         if background:
-            _reconcile_bg_jobs()
+            await asyncio.to_thread(_reconcile_bg_jobs)
             max_jobs = getattr(config, "MAX_BACKGROUND_JOBS", 9)
             default_bg_timeout = float(getattr(config, "BG_JOB_DEFAULT_TIMEOUT", 3600))
             max_bg_timeout = float(getattr(config, "BG_JOB_MAX_TIMEOUT", 36000))
-            bg_state = config.read_bg_jobs(STATE_DIR)
-            running_bash_jobs = [
-                jid for jid, j in bg_state.get("jobs", {}).items()
-                if j.get("status") == "running" and j.get("type", "bash") == "bash"
-            ]
-            if len(running_bash_jobs) >= max_jobs:
+            bg_timeout = float(timeout_seconds) if timeout_seconds is not None else default_bg_timeout
+            bg_timeout = min(max(1.0, bg_timeout), max_bg_timeout)
+            os.makedirs(JOBS_DIR, exist_ok=True)
+            start_epoch = time.time()
+            start_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            def _reserve_bash_slot(data):
+                active_bash = [
+                    jid for jid, j in data.get("jobs", {}).items()
+                    if j.get("status") == "running" and j.get("type", "bash") == "bash"
+                ]
+                if len(active_bash) >= max_jobs:
+                    return None, active_bash
+                jid_num = data.get("next_id", 1)
+                data["next_id"] = jid_num + 1
+                new_jid = f"job_{jid_num}"
+                data.setdefault("jobs", {})[new_jid] = {
+                    "job_id": new_jid,
+                    "type": "bash",
+                    "command": command,
+                    "container_boot_id": _CONTAINER_BOOT_ID,
+                    "pid": None,
+                    "pgid": None,
+                    "status": "running",
+                    "start_time": start_str,
+                    "start_epoch": start_epoch,
+                    "timeout_seconds": bg_timeout,
+                    "log_path": os.path.join(JOBS_DIR, f"{new_jid}.log"),
+                    "notified": False,
+                    "logged_to_chat": False,
+                }
+                return new_jid, active_bash
+
+            job_id, running_bash_jobs = await _update_bg_jobs_async(_reserve_bash_slot)
+            if job_id is None:
                 return (
                     f"SYSTEM ERROR: Maximum concurrent background bash jobs limit ({max_jobs}) reached "
                     f"(Active: {', '.join(running_bash_jobs)}). "
                     f"Use manage_jobs(action='list'|'wait'|'kill') before starting another background job."
                 )
 
-            bg_timeout = float(timeout_seconds) if (timeout_seconds and timeout_seconds != 180) else default_bg_timeout
-            bg_timeout = min(max(1.0, bg_timeout), max_bg_timeout)
-            os.makedirs(JOBS_DIR, exist_ok=True)
-
-            def _alloc_bash_job(data):
-                jid_num = data.get("next_id", 1)
-                data["next_id"] = jid_num + 1
-                return f"job_{jid_num}"
-
-            job_id = config.update_bg_jobs(STATE_DIR, _alloc_bash_job)
+            _ACTIVE_BG_TASKS[job_id] = {"type": "bash", "process": None, "task": None, "pgid": None}
             log_path = os.path.join(JOBS_DIR, f"{job_id}.log")
-            start_epoch = time.time()
-            start_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-            log_fp = open(log_path, "w", encoding="utf-8", buffering=1)
-            log_fp.write(
-                f"=== BACKGROUND BASH JOB: {job_id} ===\n"
-                f"Command: {command}\n"
-                f"Started: {start_str} | Timeout: {bg_timeout:.0f}s\n"
-                f"=====================================\n\n"
-            )
-            log_fp.flush()
-
-            process = await asyncio.create_subprocess_shell(
-                safe_bash_payload,
-                cwd=SANDBOX_DIR,
-                env=current_env,
-                executable="/bin/bash",
-                stdout=log_fp,
-                stderr=asyncio.subprocess.STDOUT,
-                stdin=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            log_fp = None
             try:
-                pgid = os.getpgid(process.pid)
-            except Exception:
-                pgid = process.pid
+                log_fp = open(log_path, "w", encoding="utf-8", buffering=1)
+                log_fp.write(
+                    f"=== BACKGROUND BASH JOB: {job_id} ===\n"
+                    f"Command: {command}\n"
+                    f"Started: {start_str} | Timeout: {bg_timeout:.0f}s\n"
+                    f"=====================================\n\n"
+                )
+                log_fp.flush()
 
-            def _register_bash_job(data):
-                data.setdefault("jobs", {})[job_id] = {
-                    "job_id": job_id,
-                    "type": "bash",
-                    "command": command,
-                    "pid": process.pid,
-                    "pgid": pgid,
-                    "status": "running",
-                    "start_time": start_str,
-                    "start_epoch": start_epoch,
-                    "timeout_seconds": bg_timeout,
-                    "log_path": log_path,
-                    "notified": False,
-                    "logged_to_chat": False,
-                }
-                return data
+                process = await asyncio.create_subprocess_shell(
+                    safe_bash_payload,
+                    cwd=SANDBOX_DIR,
+                    env=current_env,
+                    executable="/bin/bash",
+                    stdout=log_fp,
+                    stderr=asyncio.subprocess.STDOUT,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                try:
+                    pgid = os.getpgid(process.pid)
+                except Exception:
+                    pgid = process.pid
 
-            config.update_bg_jobs(STATE_DIR, _register_bash_job)
+                def _attach_bash_pid(data):
+                    if job_id in data.get("jobs", {}):
+                        data["jobs"][job_id]["pid"] = process.pid
+                        data["jobs"][job_id]["pgid"] = pgid
+                    return data
+
+                await _update_bg_jobs_async(_attach_bash_pid)
+            except Exception as spawn_err:
+                _ACTIVE_BG_TASKS.pop(job_id, None)
+                if log_fp is not None:
+                    try:
+                        log_fp.close()
+                    except Exception:
+                        pass
+                def _fail_bash_slot(data):
+                    if job_id in data.get("jobs", {}):
+                        data["jobs"][job_id]["status"] = "failed"
+                        data["jobs"][job_id]["exit_code"] = -1
+                        data["jobs"][job_id]["error"] = str(spawn_err)
+                    return data
+                await _update_bg_jobs_async(_fail_bash_slot)
+                raise
+
             mon_task = asyncio.create_task(_monitor_bash_job(job_id, process, log_fp, log_path, start_epoch, bg_timeout))
             _ACTIVE_BG_TASKS[job_id] = {
                 "type": "bash",
@@ -1759,13 +2570,13 @@ async def execute_bash(command: str, timeout_seconds: int = 180, background: boo
 
             # Brief grace window to catch instant syntax errors or immediate exits
             await asyncio.sleep(0.15)
-            cur_job = config.read_bg_jobs(STATE_DIR).get("jobs", {}).get(job_id, {})
+            cur_job = (await asyncio.to_thread(config.read_bg_jobs, STATE_DIR)).get("jobs", {}).get(job_id, {})
             if cur_job.get("status") in ("completed", "failed"):
                 def _mark_imm_notified(data):
                     if job_id in data.get("jobs", {}):
                         data["jobs"][job_id]["notified"] = True
                     return data
-                config.update_bg_jobs(STATE_DIR, _mark_imm_notified)
+                await _update_bg_jobs_async(_mark_imm_notified)
                 tail_out = _read_log_tail(log_path, max_lines=30)
                 return (
                     f"Background Job '{job_id}' (PID {process.pid}) finished immediately with status '{cur_job.get('status')}' "
@@ -1796,12 +2607,11 @@ async def execute_bash(command: str, timeout_seconds: int = 180, background: boo
         )
 
         try:
-            # Await the completion with an async timeout
-            timeout_val = float(timeout_seconds) if timeout_seconds else 180.0
+            # Await the completion with an async timeout (clamped 1..600s)
+            timeout_val = min(max(1.0, float(timeout_seconds)), 600.0) if timeout_seconds is not None else 180.0
             stdout_data, _ = await asyncio.wait_for(process.communicate(), timeout=timeout_val)
             
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            # If it times out or is cancelled, aggressively kill the entire process group
+        except asyncio.CancelledError:
             try:
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
             except Exception:
@@ -1813,9 +2623,24 @@ async def execute_bash(command: str, timeout_seconds: int = 180, background: boo
                 await process.wait()
             except Exception:
                 pass
-                
-            logger.error(f"[execute_bash] Command timed out after {timeout_seconds}s: {command[:200]}")
-            return f"SYSTEM ERROR: Command timed out after {timeout_seconds} seconds and was forcefully terminated."
+            raise
+
+        except asyncio.TimeoutError:
+            # If it times out, aggressively kill the entire process group
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+            try:
+                await process.wait()
+            except Exception:
+                pass
+
+            logger.error(f"[execute_bash] Command timed out after {timeout_val:.0f}s: {command[:200]}")
+            return f"SYSTEM ERROR: Command timed out after {timeout_val:.0f} seconds and was forcefully terminated."
 
         # Decode the byte stream safely
         output = stdout_data.decode('utf-8', errors='replace') if stdout_data else ""
@@ -1901,6 +2726,8 @@ async def _run_delegated_subagent(
     """Executes a delegated sub-agent task (analyst, adviser, coder, or auxiliary), saves full trace/output, and updates bg_jobs.json."""
     try:
         file_env_ctx = gather_agent_context(context_filepaths) if context_filepaths else ""
+        temp_client = None
+        temp_http_client = None
         if agent_key == "coder":
             profile = coder_profile
             client = coder_client
@@ -1913,8 +2740,17 @@ async def _run_delegated_subagent(
             user_prompt = f"--- ATTACHED ENVIRONMENT CONTEXT ---\n{file_env_ctx}\n\n--- DELEGATED OBJECTIVE ---\n{objective}"
         elif agent_key == "auxiliary":
             profile = analyst_profile
-            target_url, target_key, aux_timeout = resolve_auxiliary_endpoint(None, None, timeout_seconds)
-            client = AsyncOpenAI(base_url=target_url, api_key=target_key, timeout=aux_timeout)
+            target_url, target_key, aux_timeout = await resolve_auxiliary_endpoint(profile.get("base_url") or "litellm_proxy", profile.get("api_key"), timeout_seconds)
+            init_host = (urllib.parse.urlparse(target_url).hostname or "").lower().strip("[]").rstrip(".")
+            init_external = init_host not in HOST_ALIASES
+            temp_http_client = httpx.AsyncClient(
+                timeout=aux_timeout,
+                follow_redirects=True,
+                transport=_make_ssrf_safe_transport(init_external),
+                event_hooks={"response": [_make_redirect_hook(init_external)]},
+            )
+            temp_client = AsyncOpenAI(base_url=target_url, api_key=target_key, timeout=aux_timeout, http_client=temp_http_client)
+            client = temp_client
             sys_prompt = "You are a helpful, precise technical sub-agent."
             user_prompt = f"{file_env_ctx}\n\n{objective}"
         else:  # analyst
@@ -1934,13 +2770,22 @@ async def _run_delegated_subagent(
             err_msg = f"Payload ({payload_tokens} tokens) exceeds sub-agent context budget ({safe_budget} tokens)."
             raise ValueError(err_msg)
 
-        api_args = profile.get("api_params", {}).copy()
-        api_args["model"] = profile["model"]
-        api_args["messages"] = messages
-        api_args["timeout"] = timeout_seconds
+        api_args = _build_api_args(profile, messages, timeout=timeout_seconds)
 
-        response = await client.chat.completions.create(**api_args)
-        thinking, content = extract_thinking_and_content(response.choices[0].message)
+        try:
+            response = await client.chat.completions.create(**api_args)
+        finally:
+            if temp_client is not None:
+                try:
+                    await temp_client.close()
+                except Exception:
+                    pass
+            if temp_http_client is not None:
+                try:
+                    await temp_http_client.aclose()
+                except Exception:
+                    pass
+        thinking, content = extract_thinking_and_content(_first_choice(response, f"Delegated {agent_key}").message)
 
         tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else payload_tokens
         tokens_out = (
@@ -1949,13 +2794,13 @@ async def _run_delegated_subagent(
             else (len(tokenizer.encode(content)) if tokenizer else len(content) // 4)
         )
         thinking_tokens = (
-            getattr(response.usage.completion_tokens_details, "reasoning_tokens", 0)
+            (getattr(response.usage.completion_tokens_details, "reasoning_tokens", 0) or 0)
             if response.usage and hasattr(response.usage, "completion_tokens_details") and response.usage.completion_tokens_details
             else 0
         )
         if thinking_tokens == 0 and thinking:
             thinking_tokens = len(thinking) // 4
-        config.log_token_usage(STATE_DIR, agent_key, tokens_in, tokens_out, thinking_tokens)
+        await _log_token_usage_async(agent_key, tokens_in, tokens_out, thinking_tokens)
 
         clean_output = content.strip()
         if (agent_key == "coder" or (resolved_out and resolved_out.lower().endswith(".json"))) and clean_output.startswith("```"):
@@ -2007,7 +2852,7 @@ async def _run_delegated_subagent(
                 j["result_preview"] = clean_output[:1500]
             return data
 
-        config.update_bg_jobs(STATE_DIR, _mark_done)
+        await _update_bg_jobs_async(_mark_done)
         return True, thinking, clean_output, ""
 
     except asyncio.CancelledError:
@@ -2021,7 +2866,7 @@ async def _run_delegated_subagent(
                 j["duration_seconds"] = dur
                 j["end_time"] = end_str
             return data
-        config.update_bg_jobs(STATE_DIR, _mark_killed)
+        await _update_bg_jobs_async(_mark_killed)
         return False, "", "", "Task was killed."
 
     except Exception as e:
@@ -2045,18 +2890,26 @@ async def _run_delegated_subagent(
                 j["error"] = str(e)
                 j["failure_trace"] = trace_f
             return data
-        config.update_bg_jobs(STATE_DIR, _mark_failed)
+        await _update_bg_jobs_async(_mark_failed)
         return False, "", "", str(e)
     finally:
         _ACTIVE_BG_TASKS.pop(job_id, None)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Delegate Sub-Agent Task",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    }
+)
 async def delegate_task(
     objective: str,
     agent: str = "analyst",
-    context_filepaths: list[str] = None,
-    output_filepath: str = None,
+    context_filepaths: Optional[list[str]] = None,
+    output_filepath: Optional[str] = None,
     timeout_seconds: int = 3600,
     background: bool = True,
 ) -> str:
@@ -2102,44 +2955,36 @@ async def delegate_task(
                 effective_context_paths.append(cand_clean)
     context_filepaths = effective_context_paths
 
-    _reconcile_bg_jobs()
+    await asyncio.to_thread(_reconcile_bg_jobs)
     max_subtasks = getattr(config, "MAX_BACKGROUND_SUBTASKS", 9)
     default_bg_timeout = float(getattr(config, "BG_JOB_DEFAULT_TIMEOUT", 3600))
     max_bg_timeout = float(getattr(config, "BG_JOB_MAX_TIMEOUT", 36000))
     sub_timeout = min(max(1.0, float(timeout_seconds or default_bg_timeout)), max_bg_timeout)
 
-    bg_state = config.read_bg_jobs(STATE_DIR)
-    running_subtasks = [
-        jid for jid, j in bg_state.get("jobs", {}).items()
-        if j.get("status") == "running" and j.get("type") == "subagent"
-    ]
-    if background and len(running_subtasks) >= max_subtasks:
-        return (
-            f"SYSTEM ERROR: Maximum concurrent background delegated subtasks limit ({max_subtasks}) reached "
-            f"(Active: {', '.join(running_subtasks)}). "
-            f"Use manage_jobs(action='list'|'wait'|'kill') before starting another background subtask."
-        )
-
     os.makedirs(JOBS_DIR, exist_ok=True)
-    def _alloc_sub_job(data):
-        jid_num = data.get("next_id", 1)
-        data["next_id"] = jid_num + 1
-        return f"job_{jid_num}"
-
-    job_id = config.update_bg_jobs(STATE_DIR, _alloc_sub_job)
-    trace_path = os.path.join(JOBS_DIR, f"{job_id}_{agent_key}.md")
     start_epoch = time.time()
     start_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    def _register_sub_job(data):
-        data.setdefault("jobs", {})[job_id] = {
-            "job_id": job_id,
+    def _reserve_sub_slot(data):
+        active_subs = [
+            jid for jid, j in data.get("jobs", {}).items()
+            if j.get("status") == "running" and j.get("type") == "subagent"
+        ]
+        if background and len(active_subs) >= max_subtasks:
+            return None, active_subs
+        jid_num = data.get("next_id", 1)
+        data["next_id"] = jid_num + 1
+        new_jid = f"job_{jid_num}"
+        t_path = os.path.join(JOBS_DIR, f"{new_jid}_{agent_key}.md")
+        data.setdefault("jobs", {})[new_jid] = {
+            "job_id": new_jid,
             "type": "subagent",
             "agent": agent_key,
             "objective": objective,
+            "container_boot_id": _CONTAINER_BOOT_ID,
             "context_filepaths": context_filepaths or [],
             "output_filepath": resolved_out,
-            "log_path": trace_path,
+            "log_path": t_path,
             "status": "running",
             "start_time": start_str,
             "start_epoch": start_epoch,
@@ -2147,9 +2992,16 @@ async def delegate_task(
             "notified": not background,
             "logged_to_chat": not background,
         }
-        return data
+        return new_jid, active_subs
 
-    config.update_bg_jobs(STATE_DIR, _register_sub_job)
+    job_id, running_subtasks = await _update_bg_jobs_async(_reserve_sub_slot)
+    if job_id is None:
+        return (
+            f"SYSTEM ERROR: Maximum concurrent background delegated subtasks limit ({max_subtasks}) reached "
+            f"(Active: {', '.join(running_subtasks)}). "
+            f"Use manage_jobs(action='list'|'wait'|'kill') before starting another background subtask."
+        )
+    trace_path = os.path.join(JOBS_DIR, f"{job_id}_{agent_key}.md")
 
     if background:
         task = asyncio.create_task(
@@ -2166,6 +3018,7 @@ async def delegate_task(
             f"Use manage_jobs(action='status'|'wait', job_id='{job_id}' or 'all') to check or wait for completion."
         )
     else:
+        _ACTIVE_BG_TASKS[job_id] = {"type": "subagent", "agent": agent_key, "task": None}
         ok, thinking, clean_output, err_str = await _run_delegated_subagent(
             job_id, agent_key, objective, context_filepaths, resolved_out, trace_path, start_epoch, sub_timeout
         )
@@ -2195,10 +3048,18 @@ async def delegate_task(
         return res_msg
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Manage Background Jobs",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
 async def manage_jobs(
     action: str = "list",
-    job_id: str = None,
+    job_id: Optional[str] = None,
     wait_seconds: int = 60,
 ) -> str:
     """Inspects, waits on, or terminates background jobs (both bash commands and delegated sub-agent tasks).
@@ -2209,7 +3070,7 @@ async def manage_jobs(
       * 'kill': Terminates 'job_id' (or all running jobs if job_id='all').
     """
     act = (action or "list").strip().lower()
-    _reconcile_bg_jobs()
+    await asyncio.to_thread(_reconcile_bg_jobs)
     max_jobs = getattr(config, "MAX_BACKGROUND_JOBS", 9)
     max_subtasks = getattr(config, "MAX_BACKGROUND_SUBTASKS", 9)
     max_bg_timeout = float(getattr(config, "BG_JOB_MAX_TIMEOUT", 36000))
@@ -2224,7 +3085,7 @@ async def manage_jobs(
             return f"job_{cand}"
         return cand
 
-    def _mark_jobs_notified(jids_to_mark: list[str]):
+    async def _mark_jobs_notified(jids_to_mark: list[str]):
         if not jids_to_mark:
             return
         def _mut(data):
@@ -2233,7 +3094,7 @@ async def manage_jobs(
                 if j and j.get("status") != "running":
                     j["notified"] = True
             return data
-        config.update_bg_jobs(STATE_DIR, _mut)
+        await _update_bg_jobs_async(_mut)
 
     def _format_job_summary(jid: str, j: dict, include_tail: bool = False) -> str:
         jtype = j.get("type", "bash")
@@ -2278,7 +3139,7 @@ async def manage_jobs(
         return header
 
     if act == "list":
-        bg_state = config.read_bg_jobs(STATE_DIR)
+        bg_state = await asyncio.to_thread(config.read_bg_jobs, STATE_DIR)
         jobs = bg_state.get("jobs", {})
         if not jobs:
             return f"=== BACKGROUND JOBS (0/{max_jobs} bash, 0/{max_subtasks} subtasks active) ===\nNo background jobs have been started in this session."
@@ -2290,27 +3151,27 @@ async def manage_jobs(
         return "\n".join(lines)
 
     elif act == "status":
-        bg_state = config.read_bg_jobs(STATE_DIR)
+        bg_state = await asyncio.to_thread(config.read_bg_jobs, STATE_DIR)
         jobs = bg_state.get("jobs", {})
         if job_id and job_id.strip().lower() != "all":
             target_id = _resolve_jid(job_id, jobs)
             if target_id not in jobs:
                 return f"SYSTEM ERROR: Job '{job_id}' not found. Available jobs: {', '.join(jobs.keys()) or 'none'}."
             if jobs[target_id].get("status") != "running":
-                _mark_jobs_notified([target_id])
+                await _mark_jobs_notified([target_id])
             return _format_job_summary(target_id, jobs[target_id], include_tail=True)
         else:
             targets = [jid for jid, j in jobs.items() if j.get("status") == "running"] or list(jobs.keys())[-9:]
             if not targets:
                 return "No background jobs found."
             done_targets = [jid for jid in targets if jobs[jid].get("status") != "running"]
-            _mark_jobs_notified(done_targets)
+            await _mark_jobs_notified(done_targets)
             return "\n\n".join(_format_job_summary(jid, jobs[jid], include_tail=True) for jid in targets)
 
     elif act == "wait":
         wait_limit = min(max(1.0, float(wait_seconds or 60)), max_bg_timeout)
         deadline = time.time() + wait_limit
-        initial_jobs = config.read_bg_jobs(STATE_DIR).get("jobs", {})
+        initial_jobs = (await asyncio.to_thread(config.read_bg_jobs, STATE_DIR)).get("jobs", {})
         target_id = _resolve_jid(job_id, initial_jobs) if (job_id and job_id.strip().lower() != "all") else None
         tracked_all_ids = [
             jid for jid, j in initial_jobs.items()
@@ -2318,26 +3179,26 @@ async def manage_jobs(
         ]
 
         while time.time() < deadline:
-            _reconcile_bg_jobs()
-            jobs = config.read_bg_jobs(STATE_DIR).get("jobs", {})
+            await asyncio.to_thread(_reconcile_bg_jobs)
+            jobs = (await asyncio.to_thread(config.read_bg_jobs, STATE_DIR)).get("jobs", {})
             if target_id:
                 if target_id not in jobs:
                     return f"SYSTEM ERROR: Job '{job_id}' not found."
                 if jobs[target_id].get("status") != "running":
-                    _mark_jobs_notified([target_id])
+                    await _mark_jobs_notified([target_id])
                     return f"Job '{target_id}' finished:\n" + _format_job_summary(target_id, jobs[target_id], include_tail=True)
             else:
                 running = [jid for jid, j in jobs.items() if j.get("status") == "running"]
                 if not running:
                     report_ids = [jid for jid in tracked_all_ids if jid in jobs] or list(jobs.keys())[-9:]
-                    _mark_jobs_notified(report_ids)
+                    await _mark_jobs_notified(report_ids)
                     return "All background jobs have finished:\n\n" + "\n\n".join(
                         _format_job_summary(jid, jobs[jid], include_tail=True) for jid in report_ids
                     )
             await asyncio.sleep(0.5)
 
-        _reconcile_bg_jobs()
-        jobs = config.read_bg_jobs(STATE_DIR).get("jobs", {})
+        await asyncio.to_thread(_reconcile_bg_jobs)
+        jobs = (await asyncio.to_thread(config.read_bg_jobs, STATE_DIR)).get("jobs", {})
         if target_id and target_id in jobs:
             return (
                 f"WAIT TIMEOUT: Job '{target_id}' is still running after waiting {wait_limit:.0f}s.\n"
@@ -2352,21 +3213,38 @@ async def manage_jobs(
     elif act == "kill":
         if not job_id:
             return "SYSTEM ERROR: Provide 'job_id' (e.g. 'job_1' or 'all') to kill."
-        bg_state = config.read_bg_jobs(STATE_DIR)
+        bg_state = await asyncio.to_thread(config.read_bg_jobs, STATE_DIR)
         jobs = bg_state.get("jobs", {})
         target_arg = job_id.strip()
-        targets = (
-            [jid for jid, j in jobs.items() if j.get("status") == "running"]
-            if target_arg.lower() == "all"
-            else [_resolve_jid(target_arg, jobs)]
-        )
-        if not targets:
-            return "No running background jobs to kill."
+        if target_arg.lower() == "all":
+            targets = [jid for jid, j in jobs.items() if j.get("status") == "running"]
+            if not targets:
+                return "No running background jobs to kill."
+        else:
+            resolved_tid = _resolve_jid(target_arg, jobs)
+            if resolved_tid not in jobs:
+                return f"SYSTEM ERROR: Job '{job_id}' not found. Available jobs: {', '.join(jobs.keys()) or 'none'}."
+            targets = [resolved_tid]
+
+        now_ts = time.time()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for tid in targets:
+            if tid in _ACTIVE_BG_TASKS:
+                _ACTIVE_BG_TASKS[tid]["killed"] = True
+
+        def _pre_kill_mutator(data):
+            for tid in targets:
+                if tid in data.get("jobs", {}):
+                    j = data["jobs"][tid]
+                    j["status"] = "killed"
+                    j["exit_code"] = -15
+                    j["end_time"] = now_str
+                    j["duration_seconds"] = round(now_ts - float(j.get("start_epoch", now_ts)), 2)
+            return data
+        await _update_bg_jobs_async(_pre_kill_mutator)
 
         killed_list = []
         for tid in targets:
-            if tid not in jobs:
-                continue
             j = jobs[tid]
             active_entry = _ACTIVE_BG_TASKS.get(tid)
             if j.get("type") == "bash":
@@ -2387,18 +3265,18 @@ async def manage_jobs(
             killed_list.append(tid)
 
         await asyncio.sleep(0.1)
-        now_ts = time.time()
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_ts2 = time.time()
+        now_str2 = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         def _kill_mutator(data):
             for tid in killed_list:
                 if tid in data.get("jobs", {}):
                     j = data["jobs"][tid]
                     j["status"] = "killed"
                     j["exit_code"] = -15
-                    j["end_time"] = now_str
-                    j["duration_seconds"] = round(now_ts - float(j.get("start_epoch", now_ts)), 2)
+                    j["end_time"] = now_str2
+                    j["duration_seconds"] = round(now_ts2 - float(j.get("start_epoch", now_ts2)), 2)
             return data
-        config.update_bg_jobs(STATE_DIR, _kill_mutator)
+        await _update_bg_jobs_async(_kill_mutator)
         return f"SUCCESS: Terminated background job(s): {', '.join(killed_list)}."
 
     else:
@@ -2406,7 +3284,15 @@ async def manage_jobs(
 
         
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Write File to Workspace",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
 def write_file(filepath: str, content: str, mode: str = "w", force: bool = False) -> str:
     """Writes text content to a file in 'outputs' or 'sandbox' directory.
     - mode: 'w' (default) to overwrite, or 'a' to append content to an existing file.
@@ -2418,14 +3304,14 @@ def write_file(filepath: str, content: str, mode: str = "w", force: bool = False
     """
     
     filepath = filepath.strip() if filepath else ""
+    # 1. Resolve the absolute path (follow any symlinks first)
+    resolved_path = os.path.realpath(filepath)
+
     # Enforces code containment by routing all source code modifications through the syntax checking pipeline
     forbidden_extensions = (".py", ".js", ".ts", ".rs", ".cpp", ".c", ".hpp", ".h", ".cc", ".cxx", ".mjs", ".cjs")
-    if filepath.lower().endswith(forbidden_extensions):
-        logger.warning(f"[write_file] Blocked direct write to forbidden source extension: '{filepath}'")
+    if filepath.lower().endswith(forbidden_extensions) or resolved_path.lower().endswith(forbidden_extensions):
+        logger.warning(f"[write_file] Blocked direct write to forbidden source extension: '{filepath}' (resolved: '{resolved_path}')")
         return f"SYSTEM ERROR: You are strictly FORBIDDEN from using write_file to create source code scripts directly. You MUST use 'create_tool' with the appropriate 'language' parameter so the Coder agent can generate and validate it safely."
-
-    # 1. Resolve the absolute path
-    resolved_path = os.path.realpath(filepath)
     
     # 2. Define safe zones
     allowed_dirs = [
@@ -2478,8 +3364,16 @@ def write_file(filepath: str, content: str, mode: str = "w", force: bool = False
 
 
 # --- MEMORY TOOLS ---
-@mcp.tool()
-def view_memory_registry(category: str = None) -> str:
+@mcp.tool(
+    annotations={
+        "title": "View Memory Registry",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
+def view_memory_registry(category: Optional[str] = None) -> str:
     """Views the long-term Memory Registry. Pass NO arguments to see memory categories. Pass a category to see specific memory titles, short descriptions, and timestamps."""
     memories = load_json(MEMORY_REGISTRY_FILE)
     if not memories: return "Memory Registry is empty."
@@ -2497,13 +3391,24 @@ def view_memory_registry(category: str = None) -> str:
     return f"Category not found. Available: {list(memories.keys())}"
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Read Memory Entry",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
 def read_memory(category: str, memory_title: str) -> str:
     """Reads the full markdown text of a specific memory from the registry."""
     memories = load_json(MEMORY_REGISTRY_FILE)
     try:
         mem_data = memories[category]["memories"][memory_title]
-        filepath = os.path.join(WORKSPACE_DIR, mem_data["file"])
+        filepath = os.path.realpath(os.path.join(WORKSPACE_DIR, mem_data["file"]))
+        real_ws = os.path.realpath(WORKSPACE_DIR)
+        if os.path.commonpath([filepath, real_ws]) != real_ws:
+            return "SYSTEM ERROR: Memory file path resolves outside safe workspace boundaries."
         with open(filepath, "r", encoding="utf-8") as f:
             content = f.read()
         return f"--- MEMORY: {memory_title} ({mem_data['timestamp']}) ---\n{content}"
@@ -2513,40 +3418,56 @@ def read_memory(category: str, memory_title: str) -> str:
         return f"Error reading memory file: {str(e)}"
 
 
-@mcp.tool()
-def store_memory(category: str, category_description: str, title: str, short_description: str, detailed_markdown: str) -> str:
+@mcp.tool(
+    annotations={
+        "title": "Store Memory Entry",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
+async def store_memory(category: str, category_description: str, title: str, short_description: str, detailed_markdown: str) -> str:
     """Proactively stores an important fact, completed objective, or context into the long-term Memory Registry."""
-    memories = load_json(MEMORY_REGISTRY_FILE)
-    
-    if category not in memories:
-        memories[category] = {"category_description": category_description, "memories": {}}
-    else:
-        memories[category]["category_description"] = category_description
-        
     safe_title = re.sub(r'[^a-zA-Z0-9_]', '', title) or "memory"
     timestamp_prefix = datetime.now().strftime("%Y%m%d%H%M%S_%f")
     filename = f"{timestamp_prefix}_{safe_title}.md"
     filepath = os.path.join(MEMORIES_DIR, filename)
-    
+
     if isinstance(detailed_markdown, str) and "\\n" in detailed_markdown and "\n" not in detailed_markdown:
         detailed_markdown = detailed_markdown.replace("\\n", "\n").replace("\\t", "\t")
-        
+
     os.makedirs(MEMORIES_DIR, exist_ok=True)
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(detailed_markdown)
-        
-    memories[category]["memories"][title] = {
-        "description": short_description,
-        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "file": f"memories/{filename}"
-    }
-    
-    save_json(MEMORY_REGISTRY_FILE, memories)
+
+    async with _WORKSPACE_STATE_LOCK:
+        memories = load_json(MEMORY_REGISTRY_FILE)
+        if category not in memories:
+            memories[category] = {"category_description": category_description, "memories": {}}
+        else:
+            memories[category]["category_description"] = category_description
+
+        memories[category]["memories"][title] = {
+            "description": short_description,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "file": f"memories/{filename}"
+        }
+        save_json(MEMORY_REGISTRY_FILE, memories)
+
     return f"SUCCESS: Memory '{title}' saved to category '{category}'."
 
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Compact Context History",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    }
+)
 async def compact_context() -> str:
     """Triggers the background Memory Manager to sequence a memory extraction followed by a targeted handoff history compression."""
     current_history = load_json(CURRENT_HISTORY_FILE)
@@ -2591,18 +3512,19 @@ async def compact_context() -> str:
     # 4. Extract recent execution window dynamically up to a safe token budget (excluding system prompt)
     non_sys_history = [m for m in current_history if m.get("role") != "system"]
     sum_ctx_limit = summarizer_profile.get("context_window", config.MAX_CONTEXT_TOKENS)
-    turn_token_budget = max(20000, int(sum_ctx_limit * 0.45))
+    turn_token_budget = max(10000, int(sum_ctx_limit * 0.45))
     recent_turns = []
     accum_tokens = 0
     for msg in reversed(non_sys_history):
         msg_str = json.dumps(msg)
         msg_tok = len(tokenizer.encode(msg_str)) if tokenizer else len(msg_str) // 4
-        if recent_turns and len(recent_turns) >= 20 and (accum_tokens + msg_tok > turn_token_budget):
+        if recent_turns and (accum_tokens + msg_tok > turn_token_budget):
             break
         recent_turns.append(msg)
         accum_tokens += msg_tok
     recent_turns.reverse()
     recent_context_text = json.dumps(recent_turns, indent=2)
+    sum_safe_budget = int(sum_ctx_limit * 0.85)
 
     # Accumulators for subagent telemetry
     summarizer_thoughts = []
@@ -2648,21 +3570,17 @@ async def compact_context() -> str:
         "CRITICAL: Cross-reference the provided CURRENT MEMORY REGISTRY. Do NOT extract or duplicate facts already saved in the registry!"
     )
     
-    mem_user_prompt = (
-        f"CURRENT MEMORY REGISTRY (DO NOT DUPLICATE THESE):\n{json.dumps(current_memories, indent=2)}\n\n"
-        f"ORIGINAL GOAL:\n{initial_user_prompt}\n\n"
-        f"ACTIVE MASTER PLAN:\n{active_plan_text}\n\n"
-        f"VERIFIED DELIVERABLES ON DISK:\n{deliverables_summary}\n\n"
-        f"RECENT EXECUTION TURNS:\n{recent_context_text}"
-    )
+    def _build_mem_user_prompt(cur_recent: str) -> str:
+        return (
+            f"CURRENT MEMORY REGISTRY (DO NOT DUPLICATE THESE):\n{json.dumps(current_memories, indent=2)}\n\n"
+            f"ORIGINAL GOAL:\n{initial_user_prompt}\n\n"
+            f"ACTIVE MASTER PLAN:\n{active_plan_text}\n\n"
+            f"VERIFIED DELIVERABLES ON DISK:\n{deliverables_summary}\n\n"
+            f"RECENT EXECUTION TURNS:\n{cur_recent}"
+        )
 
-    mem_api_args = summarizer_profile["api_params"].copy()
-    mem_api_args["model"] = summarizer_profile["model"]
-    mem_api_args["messages"] = [
-        {"role": "system", "content": mem_sys_prompt},
-        {"role": "user", "content": mem_user_prompt}
-    ]
-    mem_api_args["response_format"] = memory_schema
+    mem_messages = _fit_summarizer_messages(mem_sys_prompt, _build_mem_user_prompt, recent_context_text, sum_safe_budget)
+    mem_api_args = _build_api_args(summarizer_profile, mem_messages, response_format=memory_schema)
 
     if config.VERBOSITY_MODE != "silent":
         payload_tokens = get_payload_tokens(mem_api_args["messages"])
@@ -2671,47 +3589,49 @@ async def compact_context() -> str:
     added_titles = []
     try:
         mem_response = await summarizer_client.chat.completions.create(**mem_api_args)
-        mem_thinking, mem_raw_content = extract_thinking_and_content(mem_response.choices[0].message)
+        mem_thinking, mem_raw_content = extract_thinking_and_content(_first_choice(mem_response, "Summarizer (memory)").message)
         if mem_thinking:
             summarizer_thoughts.append(f"--- MEMORY EXTRACTION THINKING ---\n{mem_thinking}")
 
         # Log token usage with fallback
         tokens_in = mem_response.usage.prompt_tokens if (mem_response.usage and mem_response.usage.prompt_tokens) else get_payload_tokens(mem_api_args["messages"])
         tokens_out = mem_response.usage.completion_tokens if (mem_response.usage and mem_response.usage.completion_tokens) else (len(tokenizer.encode(mem_raw_content)) if tokenizer else len(mem_raw_content) // 4)
-        thinking_tokens = getattr(mem_response.usage.completion_tokens_details, 'reasoning_tokens', 0) if mem_response.usage and hasattr(mem_response.usage, 'completion_tokens_details') and mem_response.usage.completion_tokens_details else 0
+        thinking_tokens = (getattr(mem_response.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if mem_response.usage and hasattr(mem_response.usage, 'completion_tokens_details') and mem_response.usage.completion_tokens_details else 0
         if thinking_tokens == 0 and mem_thinking:
             thinking_tokens = len(mem_thinking) // 4
-        config.log_token_usage(STATE_DIR, "summarizer", tokens_in, tokens_out, thinking_tokens)
+        await _log_token_usage_async("summarizer", tokens_in, tokens_out, thinking_tokens)
 
-        mem_data = extract_json_payload(mem_raw_content)
-        for memory in mem_data.get("extracted_memories", []):
-            cat = memory["category"]
-            cat_desc = memory["category_description"]
-            title = memory["title"]
-            short_desc = memory["short_description"]
-            full_text = memory["detailed_markdown"]
+        mem_data = _parse_json_object(mem_raw_content)
+        async with _WORKSPACE_STATE_LOCK:
+            current_memories = load_json(MEMORY_REGISTRY_FILE)
+            for memory in mem_data.get("extracted_memories", []):
+                cat = memory["category"]
+                cat_desc = memory["category_description"]
+                title = memory["title"]
+                short_desc = memory["short_description"]
+                full_text = memory["detailed_markdown"]
 
-            if cat not in current_memories:
-                current_memories[cat] = {"category_description": cat_desc, "memories": {}}
-            else:
-                current_memories[cat]["category_description"] = cat_desc
+                if cat not in current_memories:
+                    current_memories[cat] = {"category_description": cat_desc, "memories": {}}
+                else:
+                    current_memories[cat]["category_description"] = cat_desc
 
-            safe_title = re.sub(r'[^a-zA-Z0-9_]', '', title)
-            timestamp_prefix = datetime.now().strftime("%Y%m%d%H%M%S")
-            filename = f"{timestamp_prefix}_{safe_title}.md"
-            filepath = os.path.join(MEMORIES_DIR, filename)
+                safe_title = re.sub(r'[^a-zA-Z0-9_]', '', title) or "memory"
+                timestamp_prefix = datetime.now().strftime("%Y%m%d%H%M%S_%f")
+                filename = f"{timestamp_prefix}_{safe_title}.md"
+                filepath = os.path.join(MEMORIES_DIR, filename)
 
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(full_text)
+                with open(filepath, "w", encoding="utf-8") as f:
+                    f.write(full_text)
 
-            current_memories[cat]["memories"][title] = {
-                "description": short_desc,
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "file": f"memories/{filename}"
-            }
-            added_titles.append(f"{{'category': '{cat}', 'title': '{title}'}}")
+                current_memories[cat]["memories"][title] = {
+                    "description": short_desc,
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "file": f"memories/{filename}"
+                }
+                added_titles.append(f"{{'category': '{cat}', 'title': '{title}'}}")
 
-        save_json(MEMORY_REGISTRY_FILE, current_memories)
+            save_json(MEMORY_REGISTRY_FILE, current_memories)
 
     except Exception as e:
         trace_file = save_failure_trace("summarizer_memory", {
@@ -2737,7 +3657,7 @@ async def compact_context() -> str:
                 "properties": {
                     "handoff_markdown": {
                         "type": "string",
-                        "description": "The concise 3-section transition handoff report in markdown."
+                        "description": "The concise 4-section transition handoff report in markdown, ending with the mandatory STATE LEDGER."
                     }
                 },
                 "required": ["handoff_markdown"],
@@ -2751,30 +3671,33 @@ async def compact_context() -> str:
         "Synthesize a concise, high-signal Transition Handoff Report for the incoming Brain turn.\n\n"
         "CRITICAL REQUIREMENTS:\n"
         "1. Anchor strictly on the Original User Goal, the Master Plan, verified workspace deliverables, and recent actions.\n"
-        "2. Format your response into exactly three structured sections:\n"
+        "2. Retain all exact filepaths, IDs, accessions, hashes, ports, coordinates, and technical anchors word-for-word.\n"
+        "3. Format your response into these four structured sections:\n"
         "   ### 1. Accomplished Deliverables & Workspace State\n"
         "   - List exact verified filepaths created on disk, tools created, and biological/scientific findings established.\n"
         "   ### 2. Current Plan Status\n"
         "   - Specific checklist items completed vs. still pending in active_plan.md.\n"
         "   ### 3. Immediate Next Steps\n"
         "   - The precise next action or tool call the Brain should execute to continue progress toward the original goal.\n"
-        "3. Be technical, precise, and completely free of conversational filler."
+        "   ### STATE LEDGER (DO NOT OMIT)\n"
+        "   - Files Created & Artifact Paths: [List every absolute filepath produced on disk]\n"
+        "   - Technical IDs, Accessions & Coordinates: [List exact gene IDs, row IDs, hashes, ports, coordinates, or technical anchors established]\n"
+        "   - Registered Tools & Execution Commands: [List custom tools created and exact command patterns]\n"
+        "   - Completed Milestones: [List completed checklist objectives]\n"
+        "   - Next Pending Milestone: [The exact next operation the agent was about to perform]\n"
+        "4. Be technical, precise, and completely free of conversational filler."
     )
 
-    handoff_user_prompt = (
-        f"=== ORIGINAL USER GOAL ===\n{initial_user_prompt}\n\n"
-        f"=== ACTIVE MASTER PLAN (active_plan.md) ===\n{active_plan_text}\n\n"
-        f"=== VERIFIED WORKSPACE DELIVERABLES ===\n{deliverables_summary}\n\n"
-        f"=== RECENT EXECUTION TURNS ===\n{recent_context_text}"
-    )
+    def _build_handoff_user_prompt(cur_recent: str) -> str:
+        return (
+            f"=== ORIGINAL USER GOAL ===\n{initial_user_prompt}\n\n"
+            f"=== ACTIVE MASTER PLAN (active_plan.md) ===\n{active_plan_text}\n\n"
+            f"=== VERIFIED WORKSPACE DELIVERABLES ===\n{deliverables_summary}\n\n"
+            f"=== RECENT EXECUTION TURNS ===\n{cur_recent}"
+        )
 
-    handoff_api_args = summarizer_profile["api_params"].copy()
-    handoff_api_args["model"] = summarizer_profile["model"]
-    handoff_api_args["messages"] = [
-        {"role": "system", "content": handoff_sys_prompt},
-        {"role": "user", "content": handoff_user_prompt}
-    ]
-    handoff_api_args["response_format"] = handoff_schema
+    handoff_messages = _fit_summarizer_messages(handoff_sys_prompt, _build_handoff_user_prompt, recent_context_text, sum_safe_budget)
+    handoff_api_args = _build_api_args(summarizer_profile, handoff_messages, response_format=handoff_schema)
 
     if config.VERBOSITY_MODE != "silent":
         payload_tokens = get_payload_tokens(handoff_api_args["messages"])
@@ -2782,19 +3705,19 @@ async def compact_context() -> str:
 
     try:
         handoff_resp = await summarizer_client.chat.completions.create(**handoff_api_args)
-        handoff_thinking, handoff_raw_content = extract_thinking_and_content(handoff_resp.choices[0].message)
+        handoff_thinking, handoff_raw_content = extract_thinking_and_content(_first_choice(handoff_resp, "Summarizer (handoff)").message)
         if handoff_thinking:
             summarizer_thoughts.append(f"--- TARGETED HANDOFF THINKING ---\n{handoff_thinking}")
 
         # Log token usage with fallback
         tokens_in = handoff_resp.usage.prompt_tokens if (handoff_resp.usage and handoff_resp.usage.prompt_tokens) else get_payload_tokens(handoff_api_args["messages"])
         tokens_out = handoff_resp.usage.completion_tokens if (handoff_resp.usage and handoff_resp.usage.completion_tokens) else (len(tokenizer.encode(handoff_raw_content)) if tokenizer else len(handoff_raw_content) // 4)
-        thinking_tokens = getattr(handoff_resp.usage.completion_tokens_details, 'reasoning_tokens', 0) if handoff_resp.usage and hasattr(handoff_resp.usage, 'completion_tokens_details') and handoff_resp.usage.completion_tokens_details else 0
+        thinking_tokens = (getattr(handoff_resp.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if handoff_resp.usage and hasattr(handoff_resp.usage, 'completion_tokens_details') and handoff_resp.usage.completion_tokens_details else 0
         if thinking_tokens == 0 and handoff_thinking:
             thinking_tokens = len(handoff_thinking) // 4
-        config.log_token_usage(STATE_DIR, "summarizer", tokens_in, tokens_out, thinking_tokens)
+        await _log_token_usage_async("summarizer", tokens_in, tokens_out, thinking_tokens)
 
-        handoff_data = extract_json_payload(handoff_raw_content)
+        handoff_data = _parse_json_object(handoff_raw_content)
         handoff_markdown = handoff_data.get("handoff_markdown", "")
 
         # Backup the old bloated history before overwriting
@@ -2816,8 +3739,9 @@ async def compact_context() -> str:
             {"role": "system", "content": config.SYSTEM_PROMPTS["brain"]},
             {"role": "user", "content": handoff_full_text}
         ]
-        save_json(CURRENT_HISTORY_FILE, new_history)
-        _LOADED_SKILLS.clear()
+        async with _WORKSPACE_STATE_LOCK:
+            save_json(CURRENT_HISTORY_FILE, new_history)
+            _LOADED_SKILLS.clear()
 
         summarizer_output = f"Extracted Memories: {added_titles}\nCompressed History: 2 messages (Pristine Handoff)"
         result_msg = (
@@ -2847,7 +3771,69 @@ async def compact_context() -> str:
 _WORKSPACE_STATE_LOCK = asyncio.Lock()
 
 
-@mcp.tool()
+def _resolve_esbuild_bin() -> Optional[str]:
+    """Resolves the baked read-only esbuild binary first before checking PATH."""
+    candidate = "/app/.pixi/envs/default/lib/node_modules/tsx/node_modules/esbuild/bin/esbuild"
+    if os.path.exists(candidate):
+        return candidate
+    return shutil.which("esbuild")
+
+
+def _split_top_level_commas(raw_text: str) -> list[str]:
+    """Splits comma-separated Cargo dependencies only at depth 0 outside braces/brackets/quotes."""
+    parts = []
+    cur = []
+    brace_depth = 0
+    bracket_depth = 0
+    in_quote = None
+    escaped = False
+    for ch in raw_text:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quote:
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if in_quote == ch:
+                in_quote = None
+            elif in_quote is None:
+                in_quote = ch
+            cur.append(ch)
+            continue
+        if in_quote is None:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == "," and brace_depth == 0 and bracket_depth == 0:
+                item = "".join(cur).strip()
+                if item:
+                    parts.append(item)
+                cur = []
+                continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+@mcp.tool(
+    annotations={
+        "title": "Create Validated Code Tool",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
 async def create_tool(
     category: str, 
     category_description: str, 
@@ -2855,7 +3841,7 @@ async def create_tool(
     tool_description: str, 
     objective: str, 
     language: str = "python",
-    context_filepaths: list[str] = None  # ◄--- Universal Context Entrypoint
+    context_filepaths: Optional[list[str]] = None  # ◄--- Universal Context Entrypoint
 ) -> str:
     """Delegates code writing to the Coder LLM, validates compilation, and registers the tool.
     CRITICAL: Set 'language' explicitly to match your objective!
@@ -2877,7 +3863,22 @@ async def create_tool(
         "rust": {"ext": ".rs", "block": "rust"},
         "cpp": {"ext": ".cpp", "block": "cpp"}
     }
-    target_lang = language.lower() if language.lower() in lang_map else "python"
+    req_lang = (language or "python").strip().lower()
+    base_tool_lower = os.path.basename(tool_name or "").lower()
+    inferred_lang = None
+    for sfx_list, mapped_lang in (
+        ((".js", "_js"), "javascript"),
+        ((".ts", "_ts"), "typescript"),
+        ((".rs", "_rs"), "rust"),
+        ((".cpp", "_cpp"), "cpp"),
+    ):
+        if base_tool_lower.endswith(sfx_list):
+            inferred_lang = mapped_lang
+            break
+    if req_lang in lang_map and not (req_lang == "python" and inferred_lang):
+        target_lang = req_lang
+    else:
+        target_lang = inferred_lang or "python"
     ext = lang_map[target_lang]["ext"]
     md_block = lang_map[target_lang]["block"]
 
@@ -2910,11 +3911,25 @@ async def create_tool(
                 f"Please refine your 'context_filepaths' selection or shorten 'objective'.")
     
     last_validation_error = "Unknown error (validation failed without output)"
+    prior_existing_code = None
+    if os.path.exists(file_path):
+        try:
+            with open(file_path, "r", encoding="utf-8") as orig_f:
+                prior_existing_code = orig_f.read()
+        except Exception:
+            prior_existing_code = None
+
+    def _restore_prior_code():
+        if prior_existing_code is not None:
+            try:
+                with open(file_path, "w", encoding="utf-8") as restore_f:
+                    restore_f.write(prior_existing_code)
+            except Exception:
+                pass
+
     for attempt in range(config.MAX_TOOL_RETRIES):
         try:
-            api_args = coder_profile["api_params"].copy()
-            api_args["model"] = coder_profile["model"]
-            api_args["messages"] = messages
+            api_args = _build_api_args(coder_profile, messages)
             if "seed" in api_args:
                 api_args["seed"] = (api_args.get("seed") or 1000) + attempt
             
@@ -2922,7 +3937,7 @@ async def create_tool(
                 sys.stderr.write(f"\n\033[93m[System: Coder ({target_lang}) payload is ~{get_payload_tokens(messages)} estimated tokens]\033[0m\n")
             
             response = await coder_client.chat.completions.create(**api_args)
-            coder_thinking, raw_content = extract_thinking_and_content(response.choices[0].message)
+            coder_thinking, raw_content = extract_thinking_and_content(_first_choice(response, "Coder (create_tool)").message)
             
             stripped_raw = raw_content.strip()
             fence_match = re.search(rf"```{md_block}[ \t]*\r?\n(.*)\r?\n```", stripped_raw, re.DOTALL)
@@ -2937,13 +3952,33 @@ async def create_tool(
             # Log token usage with fallback
             tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else get_payload_tokens(api_args["messages"])
             tokens_out = response.usage.completion_tokens if (response.usage and response.usage.completion_tokens) else (len(tokenizer.encode(raw_content)) if tokenizer else len(raw_content) // 4)
-            thinking_tokens = getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
+            thinking_tokens = (getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
             if thinking_tokens == 0 and coder_thinking:
                 thinking_tokens = len(coder_thinking) // 4
-            config.log_token_usage(STATE_DIR, "coder", tokens_in, tokens_out, thinking_tokens)
+            await _log_token_usage_async("coder", tokens_in, tokens_out, thinking_tokens)
+
+            if not code.strip():
+                last_validation_error = "Generated code was empty (model may have exhausted max_tokens in reasoning without emitting code). Output complete, non-empty source code."
+                logger.warning(f"[create_tool] Attempt {attempt+1} produced empty code for '{tool_name}'")
+                save_failure_trace("coder_create_tool", {
+                    "subagent": "coder",
+                    "action": "create_tool",
+                    "tool_name": tool_name,
+                    "target_language": target_lang,
+                    "attempt": attempt + 1,
+                    "validation_error": last_validation_error,
+                    "generated_code": "",
+                    "coder_thinking": coder_thinking,
+                    "prompt_messages": messages
+                })
+                messages.append({"role": "assistant", "content": raw_content or "(empty)"})
+                messages.append({"role": "user", "content": f"Code generation failed: {last_validation_error}"})
+                continue
             
             if os.path.exists(file_path):
-                shutil.copy2(file_path, os.path.join(WORKSPACE_DIR, "archive", f"{safe_name}_{datetime.now().strftime('%Y%m%d%H%M%S')}.bak{ext}"))
+                archive_dir = os.path.join(WORKSPACE_DIR, "archive")
+                os.makedirs(archive_dir, exist_ok=True)
+                shutil.copy2(file_path, os.path.join(archive_dir, f"{safe_name}_{datetime.now().strftime('%Y%m%d%H%M%S')}.bak{ext}"))
             
             with open(file_path, "w", encoding="utf-8") as f: 
                 f.write(code)
@@ -2961,31 +3996,65 @@ async def create_tool(
                         if re.match(r'^[A-Za-z0-9_]+[A-Za-z0-9_.-]*(?:\[.*\])?(?:[<>=!~].*)?$', w) and w.lower() not in ignored_words
                     ))
                     if safe_deps_list:
-                        os.makedirs("/app/workspace/custom_packages", exist_ok=True)
-                        proc_install = await asyncio.create_subprocess_exec(
-                            sys.executable, "-m", "pip", "install", "--target", "/app/workspace/custom_packages", *safe_deps_list,
-                            cwd=WORKSPACE_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                        )
-                        _, stderr_install = await proc_install.communicate()
-                        deps_report = f"\n[SYSTEM: Installed custom dependencies: {', '.join(safe_deps_list)}]" if proc_install.returncode == 0 else f"\n[SYSTEM WARNING: Dependency fault: {stderr_install.decode('utf-8', errors='replace')}]"
+                        missing_deps = []
+                        already_installed_deps = []
+                        for dep in safe_deps_list:
+                            has_ver_pin = any(op in dep for op in ("==", ">=", "<=", "~=", "!=", ">", "<"))
+                            pkg_base = re.split(r"[\[>=<!~]", dep, maxsplit=1)[0].strip()
+                            installed = False
+                            if not has_ver_pin and pkg_base:
+                                for cand in (pkg_base, pkg_base.replace("-", "_"), pkg_base.replace("_", "-")):
+                                    try:
+                                        importlib.metadata.distribution(cand)
+                                        installed = True
+                                        break
+                                    except importlib.metadata.PackageNotFoundError:
+                                        pass
+                                if not installed:
+                                    try:
+                                        if importlib.util.find_spec(pkg_base.replace("-", "_")) is not None:
+                                            installed = True
+                                    except Exception:
+                                        pass
+                            if installed:
+                                already_installed_deps.append(dep)
+                            else:
+                                missing_deps.append(dep)
+
+                        if missing_deps:
+                            os.makedirs("/app/workspace/custom_packages", exist_ok=True)
+                            pip_cmd = [sys.executable, "-m", "pip", "install", "--target", "/app/workspace/custom_packages", *missing_deps]
+                            proc_install = await asyncio.create_subprocess_exec(
+                                *pip_cmd,
+                                cwd=WORKSPACE_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                stdin=asyncio.subprocess.DEVNULL
+                            )
+                            try:
+                                _, stderr_install = await asyncio.wait_for(proc_install.communicate(), timeout=180.0)
+                                deps_report = f"\n[SYSTEM: Installed custom dependencies: {', '.join(missing_deps)}]" if proc_install.returncode == 0 else f"\n[SYSTEM WARNING: Dependency fault: {stderr_install.decode('utf-8', errors='replace')}]"
+                            except asyncio.TimeoutError:
+                                try:
+                                    proc_install.kill()
+                                    await proc_install.wait()
+                                except Exception:
+                                    pass
+                                deps_report = f"\n[SYSTEM WARNING: Dependency install timed out after 180s for: {', '.join(missing_deps)}]"
+                        elif already_installed_deps:
+                            deps_report = f"\n[SYSTEM: Dependencies already pre-installed: {', '.join(already_installed_deps)}]"
 
             # Dynamic platform syntax compile evaluations across all supported execution architectures
             is_valid = True
             err_msg = ""
             if target_lang == "python":
-                check = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "py_compile", filename], cwd=TOOLS_DIR, capture_output=True, text=True)
+                check = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "py_compile", filename], cwd=TOOLS_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
                 if check.returncode != 0: is_valid = False; err_msg = check.stderr
             elif target_lang == "javascript":
-                check = await asyncio.to_thread(subprocess.run, ["node", "--check", filename], cwd=TOOLS_DIR, capture_output=True, text=True)
+                check = await asyncio.to_thread(subprocess.run, ["node", "--check", filename], cwd=TOOLS_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
                 if check.returncode != 0: is_valid = False; err_msg = check.stderr
             elif target_lang == "typescript":
                 # Validates TypeScript syntax via esbuild transpilation over stdin + node --check
                 # This guarantees syntax verification WITHOUT executing top-level code.
-                esbuild_bin = shutil.which("esbuild")
-                if not esbuild_bin:
-                    candidate = "/app/.pixi/envs/default/lib/node_modules/tsx/node_modules/esbuild/bin/esbuild"
-                    if os.path.exists(candidate):
-                        esbuild_bin = candidate
+                esbuild_bin = _resolve_esbuild_bin()
                 if esbuild_bin:
                     try:
                         with open(os.path.join(TOOLS_DIR, filename), "rb") as ts_file:
@@ -3015,27 +4084,23 @@ async def create_tool(
                         is_valid = False
                         err_msg = f"TypeScript syntax validation exception: {str(ts_err)}"
                 else:
-                    check = await asyncio.to_thread(subprocess.run, ["node", "--check", filename], cwd=TOOLS_DIR, capture_output=True, text=True)
+                    check = await asyncio.to_thread(subprocess.run, ["node", "--check", filename], cwd=TOOLS_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True)
                     if check.returncode != 0: is_valid = False; err_msg = check.stderr
             elif target_lang == "rust":
-                # Flawless validation: Provisions an isolated cargo scratchpad project to resolve external crates automatically
-                scratch_dir = f"/app/workspace/sandbox/.check_rust_{safe_name}"
-                os.makedirs(os.path.join(scratch_dir, "src"), exist_ok=True)
-                
-                # Parse optional crate dependencies from comments (e.g., // REQUIRES: serde_json = "1.0")
+                # Provisions an isolated cargo scratchpad project to resolve external crates automatically and cleans up afterwards
+                scratch_dir = f"/app/workspace/sandbox/.check_rust_{safe_name}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
                 extra_deps = []
                 for line in code.splitlines()[:15]:
                     stripped = line.strip()
                     if stripped.startswith(("// REQUIRES:", "// CRATES:", "// DEPENDENCIES:")):
                         raw_crates = stripped.split(":", 1)[1].strip()
-                        for c in raw_crates.split(","):
-                            c = c.strip()
+                        for c in _split_top_level_commas(raw_crates):
                             if c:
                                 extra_deps.append(c if "=" in c else f'{c} = "*"')
-                                
+
                 deps_lines = extra_deps
                 deps_block = "\n".join(deps_lines) + ("\n" if deps_lines else "")
-                
+
                 cargo_toml_content = f"""[package]
 name = "check_rust"
 version = "0.1.0"
@@ -3043,22 +4108,40 @@ edition = "2021"
 
 [dependencies]
 {deps_block}"""
-                with open(os.path.join(scratch_dir, "Cargo.toml"), "w", encoding="utf-8") as f:
-                    f.write(cargo_toml_content)
-                    
-                # Copies the created target source file into the scratchpad context entrypoint
-                shutil.copy2(file_path, os.path.join(scratch_dir, "src", "main.rs"))
-                
-                # Executes cargo check - verifies language tokens and syncs library assets simultaneously
-                check = await asyncio.to_thread(subprocess.run, ["cargo", "check", "-q"], cwd=scratch_dir, capture_output=True, text=True)
-                if check.returncode != 0: 
-                    is_valid = False
-                    err_msg = check.stderr
+                try:
+                    os.makedirs(os.path.join(scratch_dir, "src"), exist_ok=True)
+                    with open(os.path.join(scratch_dir, "Cargo.toml"), "w", encoding="utf-8") as f:
+                        f.write(cargo_toml_content)
+                    shutil.copy2(file_path, os.path.join(scratch_dir, "src", "main.rs"))
+                    check = await asyncio.to_thread(subprocess.run, ["cargo", "check", "-q"], cwd=scratch_dir, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                    if check.returncode != 0:
+                        is_valid = False
+                        err_msg = check.stderr
+                finally:
+                    shutil.rmtree(scratch_dir, ignore_errors=True)
 
             elif target_lang == "cpp":
-                # GNU compiler syntax check mode - parses headers and code templates without linking output files
-                check = await asyncio.to_thread(subprocess.run, ["g++", "-fsyntax-only", "-std=c++17", filename], cwd=TOOLS_DIR, capture_output=True, text=True)
-                if check.returncode != 0: is_valid = False; err_msg = check.stderr
+                # GNU compiler syntax check + binary link check so link failures trigger retries
+                check = await asyncio.to_thread(subprocess.run, ["g++", "-fsyntax-only", "-std=c++17", filename], cwd=TOOLS_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                if check.returncode != 0:
+                    is_valid = False
+                    err_msg = check.stderr
+                else:
+                    bin_dir = os.path.join(TOOLS_DIR, "bin")
+                    os.makedirs(bin_dir, exist_ok=True)
+                    bin_path = os.path.join(bin_dir, safe_name)
+                    link_check = await asyncio.to_thread(
+                        subprocess.run,
+                        ["g++", "-std=c++17", "-O2", file_path, "-o", bin_path],
+                        cwd=TOOLS_DIR,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if link_check.returncode != 0:
+                        is_valid = False
+                        err_msg = link_check.stderr or link_check.stdout or "C++ linking failed"
 
             # --- Behavioral Pre-Registration Smoke Test ---
             if is_valid and target_lang in ["python", "javascript", "typescript"]:
@@ -3078,7 +4161,7 @@ edition = "2021"
                     try:
                         smoke_res = await asyncio.to_thread(
                             subprocess.run, smoke_cmd, cwd=TOOLS_DIR, env=smoke_env,
-                            capture_output=True, text=True, timeout=4
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4
                         )
                         # Check if running generated an unhandled traceback or runtime crash
                         combined_err = (smoke_res.stderr + smoke_res.stdout).lower()
@@ -3108,7 +4191,6 @@ edition = "2021"
                     run_hint = f"execute_bash('tsx {file_path}')"
                 elif target_lang == "cpp":
                     try:
-                        await asyncio.to_thread(subprocess.run, ["g++", "-std=c++17", "-O2", file_path, "-o", bin_path], cwd=TOOLS_DIR, capture_output=True, text=True, timeout=30)
                         shutil.copy2(bin_path, f"{file_path}_bin")
                     except Exception:
                         pass
@@ -3132,12 +4214,12 @@ edition = "2021"
 
                     if os.path.exists("/app/workspace/.git"):
                         try:
-                            proc_add = await asyncio.create_subprocess_exec("git", "add", file_path, cwd=WORKSPACE_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                            proc_add = await asyncio.create_subprocess_exec("git", "add", file_path, cwd=WORKSPACE_DIR, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                             await proc_add.communicate()
-                            proc_diff = await asyncio.create_subprocess_exec("git", "diff", "--cached", "--quiet", cwd=WORKSPACE_DIR)
+                            proc_diff = await asyncio.create_subprocess_exec("git", "diff", "--cached", "--quiet", cwd=WORKSPACE_DIR, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                             if (await proc_diff.wait()) != 0:
                                 clean_desc = re.sub(r'[\r\n\x00-\x1f]+', ' ', tool_description).strip()[:40]
-                                proc_commit = await asyncio.create_subprocess_exec("git", "commit", "-m", f"feat(coder): create {target_lang} tool {safe_name} - {clean_desc}", cwd=WORKSPACE_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                                proc_commit = await asyncio.create_subprocess_exec("git", "commit", "-m", f"feat(coder): create {target_lang} tool {safe_name} - {clean_desc}", cwd=WORKSPACE_DIR, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                                 await proc_commit.communicate()
                         except Exception:
                             pass
@@ -3168,6 +4250,7 @@ edition = "2021"
                 messages.append({"role": "user", "content": f"Code validation failed. Error:\n{err_msg}\nPlease patch the syntax rules and return the raw block."})
                 
         except Exception as e:
+            _restore_prior_code()
             logger.error(f"[create_tool] Exception on attempt {attempt+1} for '{tool_name}': {str(e)}")
             trace_file = save_failure_trace("coder_create_tool_exception", {
                 "subagent": "coder",
@@ -3182,6 +4265,7 @@ edition = "2021"
             return f"Fatal Tool Creation Exception on attempt {attempt+1}: {str(e)}{trace_note}"
             
     logger.error(f"[create_tool] Tool creation failed after {config.MAX_TOOL_RETRIES} attempts for '{tool_name}': {last_validation_error[:200]}")
+    _restore_prior_code()
     trace_file = save_failure_trace("coder_create_tool_final", {
         "subagent": "coder",
         "action": "create_tool",
@@ -3200,7 +4284,15 @@ edition = "2021"
     return fail_msg
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Edit Existing Code File",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    }
+)
 async def edit_code(filepath: str, edit_objective: str) -> str:
     """Delegates a targeted code modification task directly to the Coder agent.
     The Coder will natively read the existing file from disk, isolate the target lines, 
@@ -3215,11 +4307,25 @@ async def edit_code(filepath: str, edit_objective: str) -> str:
     real_target = os.path.realpath(filepath)
     if not os.path.exists(real_target):
         return f"SYSTEM ERROR: Target file '{filepath}' does not exist."
-    if (os.path.commonpath([real_target, "/app/workspace"]) != "/app/workspace" or
-        os.path.commonpath([real_target, "/app/workspace/state"]) == "/app/workspace/state" or
-        os.path.commonpath([real_target, "/app/workspace/.git"]) == "/app/workspace/.git"):
+    _protected_roots = (
+        "/app/workspace/state",
+        "/app/workspace/.git",
+        "/app/workspace/memories",
+        "/app/workspace/archive",
+        "/app/workspace/logs",
+        "/app/workspace/histories",
+    )
+    if os.path.commonpath([real_target, "/app/workspace"]) != "/app/workspace" or any(
+        os.path.commonpath([real_target, p]) == p for p in _protected_roots
+    ):
         return f"SYSTEM ERROR: Target file '{filepath}' is protected or falls outside workspace boundaries."
 
+    lock = _FILE_EDIT_LOCKS.setdefault(real_target, asyncio.Lock())
+    async with lock:
+        return await _edit_code_unlocked(filepath, real_target, edit_objective)
+
+
+async def _edit_code_unlocked(filepath: str, real_target: str, edit_objective: str) -> str:
     # 1. Natively read the file content from disk so the Coder can see it
     with open(real_target, "r", encoding="utf-8") as f:
         current_code = f.read()
@@ -3263,10 +4369,7 @@ async def edit_code(filepath: str, edit_objective: str) -> str:
                 f"Consider splitting the file or editing smaller modules.")
 
     try:
-        api_args = coder_profile["api_params"].copy()
-        api_args["model"] = coder_profile["model"]
-        api_args["messages"] = messages
-        api_args["response_format"] = {
+        edit_schema = {
             "type": "json_schema",
             "json_schema": {
                 "name": "code_edit_schema",
@@ -3302,178 +4405,351 @@ async def edit_code(filepath: str, edit_objective: str) -> str:
                 }
             }
         }
+        api_args = _build_api_args(coder_profile, messages, response_format=edit_schema)
 
-        response = await coder_client.chat.completions.create(**api_args)
-        coder_thinking, raw_json_str = extract_thinking_and_content(response.choices[0].message)
-        
-        # Log Coder token usage with fallback
-        tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else get_payload_tokens(api_args["messages"])
-        tokens_out = response.usage.completion_tokens if (response.usage and response.usage.completion_tokens) else (len(tokenizer.encode(raw_json_str)) if tokenizer else len(raw_json_str) // 4)
-        thinking_tokens = getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
-        if thinking_tokens == 0 and coder_thinking:
-            thinking_tokens = len(coder_thinking) // 4
-        config.log_token_usage(STATE_DIR, "coder", tokens_in, tokens_out, thinking_tokens)
-
-        # Parse structural change instructions safely
-        try:
-            edit_data = extract_json_payload(raw_json_str)
-        except json.JSONDecodeError as e:
-            trace_file = save_failure_trace("coder_edit_json", {
-                "subagent": "coder",
-                "action": "edit_code",
-                "filepath": filepath,
-                "objective": edit_objective,
-                "error": f"JSON decode error: {str(e)}",
-                "raw_response": raw_json_str,
-                "coder_thinking": coder_thinking
+        def _queue_retry(reason: str) -> bool:
+            if edit_attempt >= 1:
+                return False
+            logger.info(f"[edit_code] Retrying '{filepath}' after attempt {edit_attempt + 1} failure: {reason.splitlines()[0]}")
+            messages.append({"role": "assistant", "content": (raw_json_str or "")[:12000]})
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"Your previous edit attempt failed validation:\n{reason}\n"
+                    "Return a corrected JSON object matching code_edit_schema with exact, unique search_string blocks copied verbatim from the source code and valid syntax."
+                ),
             })
-            fail_msg = f"SYSTEM ERROR: Coder returned invalid JSON for code edit: {str(e)}"
-            if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
-            if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
-            fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
-            return fail_msg
+            return True
 
-        status = str(edit_data.get("status", "success")).lower()
-        explanation = edit_data.get("explanation", "")
-        edits_list = edit_data.get("edits", [])
-        if not edits_list and "search_string" in edit_data:
-            edits_list = [{"search_string": edit_data["search_string"], "replace_string": edit_data.get("replace_string", "")}]
+        for edit_attempt in range(2):
+            attempt_api_args = api_args.copy()
+            if "seed" in attempt_api_args and attempt_api_args["seed"] is not None:
+                attempt_api_args["seed"] = attempt_api_args["seed"] + edit_attempt
 
-        if status in ("target_not_found", "error") or not edits_list:
-            reason = explanation or ("Target code specified in objective not found in file." if status == "target_not_found" else "The Coder returned an empty edits list. No modifications applied.")
-            trace_file = save_failure_trace("coder_edit_target_missing", {
-                "subagent": "coder",
-                "action": "edit_code",
-                "filepath": filepath,
-                "objective": edit_objective,
-                "status": status,
-                "explanation": explanation,
-                "raw_response": raw_json_str,
-                "coder_thinking": coder_thinking
-            })
-            fail_msg = f"SYSTEM ERROR: The Coder could not apply code edit ({status}): {reason}"
-            if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
-            if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
-            fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
-            return fail_msg
+            response = await coder_client.chat.completions.create(**attempt_api_args)
+            coder_thinking, raw_json_str = extract_thinking_and_content(_first_choice(response, "Coder (edit_code)").message)
+            
+            # Log Coder token usage with fallback
+            tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else get_payload_tokens(attempt_api_args["messages"])
+            tokens_out = response.usage.completion_tokens if (response.usage and response.usage.completion_tokens) else (len(tokenizer.encode(raw_json_str)) if tokenizer else len(raw_json_str) // 4)
+            thinking_tokens = (getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
+            if thinking_tokens == 0 and coder_thinking:
+                thinking_tokens = len(coder_thinking) // 4
+            await _log_token_usage_async("coder", tokens_in, tokens_out, thinking_tokens)
 
-        # Validate that all search blocks exist before applying any modification
-        working_code = current_code
-        applied_blocks = []
-        for idx, edit_item in enumerate(edits_list, 1):
-            s_block = edit_item.get("search_string", "")
-            r_block = edit_item.get("replace_string", "")
-            if not s_block:
-                logger.warning(f"[edit_code] Edit #{idx} in '{filepath}' provided empty search_string")
-                return f"SYSTEM ERROR: Edit #{idx} provided an empty search_string. Aborting modifications for safety."
-            match_count = working_code.count(s_block)
-            if match_count > 1:
-                logger.warning(f"[edit_code] Non-unique search string in '{filepath}' on edit #{idx} ({match_count} occurrences)")
-                trace_file = save_failure_trace("coder_edit_duplicate", {
+            # Parse structural change instructions safely
+            try:
+                edit_data = _parse_json_object(raw_json_str)
+            except json.JSONDecodeError as e:
+                if _queue_retry(f"Invalid JSON returned: {str(e)}"):
+                    continue
+                trace_file = save_failure_trace("coder_edit_json", {
                     "subagent": "coder",
                     "action": "edit_code",
                     "filepath": filepath,
                     "objective": edit_objective,
-                    "edit_index": idx,
-                    "search_string": s_block,
-                    "match_count": match_count,
-                    "coder_thinking": coder_thinking,
+                    "error": f"JSON decode error: {str(e)}",
+                    "raw_response": raw_json_str,
+                    "coder_thinking": coder_thinking
                 })
-                fail_msg = (
-                    f"SYSTEM ERROR: Edit #{idx} 'search_string' matches {match_count} times in '{filepath}'. "
-                    f"It must match uniquely (exactly 1 time). Include more surrounding context lines in 'search_string' to make it unique. "
-                    f"Aborting all modifications for safety."
-                )
+                fail_msg = f"SYSTEM ERROR: Coder returned invalid JSON for code edit: {str(e)}"
                 if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
                 if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
                 fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
                 return fail_msg
-            if s_block not in working_code:
-                logger.warning(f"[edit_code] Search string mismatch in '{filepath}' on edit #{idx}")
-                # Provide diagnostic near-match context so the Coder can self-correct indentation/spacing immediately
-                file_lines = working_code.splitlines()
-                search_lines = s_block.splitlines()
-                first_search_line = search_lines[0].strip() if search_lines else ""
-                near_lines = []
-                for l_idx, line in enumerate(file_lines):
-                    if first_search_line and first_search_line in line:
-                        start_ctx = max(0, l_idx - 1)
-                        end_ctx = min(len(file_lines), l_idx + len(search_lines) + 2)
-                        near_lines = file_lines[start_ctx:end_ctx]
+
+            status = str(edit_data.get("status", "success")).lower()
+            explanation = edit_data.get("explanation", "")
+            edits_list = edit_data.get("edits", [])
+            if not edits_list and "search_string" in edit_data:
+                edits_list = [{"search_string": edit_data["search_string"], "replace_string": edit_data.get("replace_string", "")}]
+
+            if status in ("target_not_found", "error") or not edits_list:
+                reason = explanation or ("Target code specified in objective not found in file." if status == "target_not_found" else "The Coder returned an empty edits list. No modifications applied.")
+                trace_file = save_failure_trace("coder_edit_target_missing", {
+                    "subagent": "coder",
+                    "action": "edit_code",
+                    "filepath": filepath,
+                    "objective": edit_objective,
+                    "status": status,
+                    "explanation": explanation,
+                    "raw_response": raw_json_str,
+                    "coder_thinking": coder_thinking
+                })
+                fail_msg = f"SYSTEM ERROR: The Coder could not apply code edit ({status}): {reason}"
+                if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
+                if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                return fail_msg
+
+            # Validate that all search blocks exist before applying any modification
+            working_code = current_code
+            applied_blocks = []
+            retry_needed = False
+            for idx, edit_item in enumerate(edits_list, 1):
+                s_block = edit_item.get("search_string", "")
+                r_block = edit_item.get("replace_string", "")
+                if not s_block:
+                    if _queue_retry(f"Edit #{idx} provided an empty search_string."):
+                        retry_needed = True
                         break
-                diff_hint = ""
-                if near_lines:
-                    diff_hint = f"\nClosest matching lines in file:\n```\n" + "\n".join(near_lines) + "\n```\n"
-                trace_file = save_failure_trace("coder_edit_mismatch", {
-                    "subagent": "coder",
-                    "action": "edit_code",
-                    "filepath": filepath,
-                    "objective": edit_objective,
-                    "edit_index": idx,
-                    "search_string": s_block,
-                    "replace_string": r_block,
-                    "coder_thinking": coder_thinking,
-                    "closest_lines": near_lines
-                })
-                fail_msg = (
-                    f"SYSTEM ERROR: The Coder generated a 'search_string' in edit #{idx} that does not match the actual file lines exactly. "
-                    f"Aborting all modifications for safety.{diff_hint}"
-                    f"Ensure exact match of leading whitespace, indentation, and newlines."
-                )
-                if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
-                if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
-                fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
-                return fail_msg
-            working_code = working_code.replace(s_block, r_block, 1)
-            applied_blocks.append(f"--- EDIT #{idx} ---\nSearch Block:\n{s_block}\n\nReplace Block:\n{r_block}")
-
-        updated_code = working_code
-
-        # Pre-flight syntax validation before modifying disk
-        ext = os.path.splitext(filepath)[1].lower()
-        if ext == ".py":
-            try:
-                compile(updated_code, filepath, 'exec')
-            except SyntaxError as e:
-                bad_line = f" ({e.text.strip()})" if e.text else ""
-                logger.error(f"[edit_code] Python syntax error in '{filepath}' on line {e.lineno}: {e.msg}{bad_line}")
-                trace_file = save_failure_trace("coder_edit_syntax", {
-                    "subagent": "coder",
-                    "action": "edit_code",
-                    "filepath": filepath,
-                    "objective": edit_objective,
-                    "error": f"SyntaxError line {e.lineno}: {e.msg}{bad_line}",
-                    "coder_thinking": coder_thinking,
-                    "raw_json_str": raw_json_str
-                })
-                fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a Python syntax error on line {e.lineno}{bad_line}: {e.msg}. File on disk was NOT modified."
-                if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
-                if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
-                fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
-                return fail_msg
-        elif ext in (".js", ".cpp", ".cc", ".cxx"):
-            os.makedirs(SANDBOX_DIR, exist_ok=True)
-            tmp_chk_path = os.path.join(SANDBOX_DIR, f".edit_check_{os.getpid()}{ext}")
-            try:
-                with open(tmp_chk_path, "w", encoding="utf-8") as tf:
-                    tf.write(updated_code)
-                chk_cmd = ["node", "--check", tmp_chk_path] if ext == ".js" else ["g++", "-fsyntax-only", "-std=c++17", tmp_chk_path]
-                chk_res = await asyncio.to_thread(subprocess.run, chk_cmd, capture_output=True, text=True, timeout=15)
-                if chk_res.returncode != 0:
-                    err_detail = (chk_res.stderr or chk_res.stdout or "Syntax validation failed").strip()
-                    fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a syntax error:\n{err_detail}\nFile on disk was NOT modified."
+                    logger.warning(f"[edit_code] Edit #{idx} in '{filepath}' provided empty search_string")
+                    return f"SYSTEM ERROR: Edit #{idx} provided an empty search_string. Aborting modifications for safety."
+                match_count = working_code.count(s_block)
+                if match_count > 1:
+                    if _queue_retry(f"Edit #{idx} 'search_string' matches {match_count} times in '{filepath}'. Include more surrounding context lines to make it unique."):
+                        retry_needed = True
+                        break
+                    logger.warning(f"[edit_code] Non-unique search string in '{filepath}' on edit #{idx} ({match_count} occurrences)")
+                    trace_file = save_failure_trace("coder_edit_duplicate", {
+                        "subagent": "coder",
+                        "action": "edit_code",
+                        "filepath": filepath,
+                        "objective": edit_objective,
+                        "edit_index": idx,
+                        "search_string": s_block,
+                        "match_count": match_count,
+                        "coder_thinking": coder_thinking,
+                    })
+                    fail_msg = (
+                        f"SYSTEM ERROR: Edit #{idx} 'search_string' matches {match_count} times in '{filepath}'. "
+                        f"It must match uniquely (exactly 1 time). Include more surrounding context lines in 'search_string' to make it unique. "
+                        f"Aborting all modifications for safety."
+                    )
+                    if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
                     if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
                     fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
                     return fail_msg
-            finally:
-                if os.path.exists(tmp_chk_path):
-                    try: os.remove(tmp_chk_path)
-                    except Exception: pass
+                if s_block not in working_code:
+                    # Provide diagnostic near-match context so the Coder can self-correct indentation/spacing immediately
+                    file_lines = working_code.splitlines()
+                    search_lines = s_block.splitlines()
+                    first_search_line = search_lines[0].strip() if search_lines else ""
+                    near_lines = []
+                    for l_idx, line in enumerate(file_lines):
+                        if first_search_line and first_search_line in line:
+                            start_ctx = max(0, l_idx - 1)
+                            end_ctx = min(len(file_lines), l_idx + len(search_lines) + 2)
+                            near_lines = file_lines[start_ctx:end_ctx]
+                            break
+                    diff_hint = ""
+                    if near_lines:
+                        diff_hint = f"\nClosest matching lines in file:\n```\n" + "\n".join(near_lines) + "\n```\n"
+                    if _queue_retry(f"Edit #{idx} 'search_string' did not match the file verbatim.{diff_hint}"):
+                        retry_needed = True
+                        break
+                    logger.warning(f"[edit_code] Search string mismatch in '{filepath}' on edit #{idx}")
+                    trace_file = save_failure_trace("coder_edit_mismatch", {
+                        "subagent": "coder",
+                        "action": "edit_code",
+                        "filepath": filepath,
+                        "objective": edit_objective,
+                        "edit_index": idx,
+                        "search_string": s_block,
+                        "replace_string": r_block,
+                        "coder_thinking": coder_thinking,
+                        "closest_lines": near_lines
+                    })
+                    fail_msg = (
+                        f"SYSTEM ERROR: The Coder generated a 'search_string' in edit #{idx} that does not match the actual file lines exactly. "
+                        f"Aborting all modifications for safety.{diff_hint}"
+                        f"Ensure exact match of leading whitespace, indentation, and newlines."
+                    )
+                    if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
+                    if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                    fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                    return fail_msg
+                working_code = working_code.replace(s_block, r_block, 1)
+                applied_blocks.append(f"--- EDIT #{idx} ---\nSearch Block:\n{s_block}\n\nReplace Block:\n{r_block}")
+
+            if retry_needed:
+                continue
+
+            updated_code = working_code
+
+            # Pre-flight syntax validation before modifying disk
+            ext = os.path.splitext(filepath)[1].lower()
+            if ext == ".py":
+                try:
+                    compile(updated_code, filepath, 'exec')
+                except SyntaxError as e:
+                    bad_line = f" ({e.text.strip()})" if e.text else ""
+                    if _queue_retry(f"Python SyntaxError on line {e.lineno}{bad_line}: {e.msg}"):
+                        continue
+                    logger.error(f"[edit_code] Python syntax error in '{filepath}' on line {e.lineno}: {e.msg}{bad_line}")
+                    trace_file = save_failure_trace("coder_edit_syntax", {
+                        "subagent": "coder",
+                        "action": "edit_code",
+                        "filepath": filepath,
+                        "objective": edit_objective,
+                        "error": f"SyntaxError line {e.lineno}: {e.msg}{bad_line}",
+                        "coder_thinking": coder_thinking,
+                        "raw_json_str": raw_json_str
+                    })
+                    fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a Python syntax error on line {e.lineno}{bad_line}: {e.msg}. File on disk was NOT modified."
+                    if trace_file: fail_msg += f"\n[SYSTEM: Failure trace saved to '{trace_file}']"
+                    if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                    fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                    return fail_msg
+            elif ext in (".js", ".cpp", ".cc", ".cxx"):
+                os.makedirs(SANDBOX_DIR, exist_ok=True)
+                tmp_chk_path = os.path.join(SANDBOX_DIR, f".edit_check_{os.getpid()}_{uuid.uuid4().hex[:8]}{ext}")
+                try:
+                    with open(tmp_chk_path, "w", encoding="utf-8") as tf:
+                        tf.write(updated_code)
+                    chk_cmd = ["node", "--check", tmp_chk_path] if ext == ".js" else ["g++", "-fsyntax-only", "-std=c++17", f"-I{os.path.dirname(real_target)}", tmp_chk_path]
+                    chk_res = await asyncio.to_thread(subprocess.run, chk_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                    if chk_res.returncode != 0:
+                        err_detail = (chk_res.stderr or chk_res.stdout or "Syntax validation failed").strip()
+                        if _queue_retry(f"Syntax error:\n{err_detail}"):
+                            continue
+                        fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a syntax error:\n{err_detail}\nFile on disk was NOT modified."
+                        if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                        fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                        return fail_msg
+                finally:
+                    if os.path.exists(tmp_chk_path):
+                        try: os.remove(tmp_chk_path)
+                        except Exception: pass
+            elif ext == ".ts":
+                esbuild_bin = _resolve_esbuild_bin()
+                if esbuild_bin:
+                    try:
+                        eb_check = await asyncio.to_thread(
+                            subprocess.run,
+                            [esbuild_bin, "--loader=ts", "--format=esm"],
+                            input=updated_code.encode("utf-8"),
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        if eb_check.returncode != 0:
+                            err_detail = eb_check.stderr.decode("utf-8", errors="replace").strip()
+                            if _queue_retry(f"TypeScript syntax error:\n{err_detail}"):
+                                continue
+                            fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a TypeScript syntax error:\n{err_detail}\nFile on disk was NOT modified."
+                            if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                            fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                            return fail_msg
+                        node_check = await asyncio.to_thread(
+                            subprocess.run,
+                            ["node", "--check", "--input-type=module"],
+                            input=eb_check.stdout,
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        if node_check.returncode != 0:
+                            err_detail = node_check.stderr.decode("utf-8", errors="replace").strip()
+                            if _queue_retry(f"TypeScript/JS syntax error:\n{err_detail}"):
+                                continue
+                            fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a TypeScript/JS syntax error:\n{err_detail}\nFile on disk was NOT modified."
+                            if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                            fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                            return fail_msg
+                    except Exception as ts_err:
+                        return f"SYSTEM ERROR: TypeScript syntax validation exception: {ts_err}. File on disk was NOT modified."
+            elif ext == ".rs":
+                os.makedirs(SANDBOX_DIR, exist_ok=True)
+                rs_deps = []
+                for line in updated_code.splitlines()[:15]:
+                    stripped_ln = line.strip()
+                    if stripped_ln.startswith(("// REQUIRES:", "// CRATES:", "// DEPENDENCIES:")):
+                        raw_crates = stripped_ln.split(":", 1)[1].strip()
+                        for c in _split_top_level_commas(raw_crates):
+                            if c:
+                                rs_deps.append(c if "=" in c else f'{c} = "*"')
+                if rs_deps:
+                    rs_scratch = os.path.join(SANDBOX_DIR, f".edit_rust_{os.getpid()}_{uuid.uuid4().hex[:8]}")
+                    try:
+                        os.makedirs(os.path.join(rs_scratch, "src"), exist_ok=True)
+                        with open(os.path.join(rs_scratch, "Cargo.toml"), "w", encoding="utf-8") as cf:
+                            cf.write('[package]\nname = "edit_check"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n' + "\n".join(rs_deps) + "\n")
+                        with open(os.path.join(rs_scratch, "src", "main.rs"), "w", encoding="utf-8") as rf:
+                            rf.write(updated_code)
+                        chk_res = await asyncio.to_thread(subprocess.run, ["cargo", "check", "-q"], cwd=rs_scratch, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                        if chk_res.returncode != 0:
+                            err_detail = (chk_res.stderr or chk_res.stdout or "Rust cargo check failed").strip()
+                            if _queue_retry(f"Rust error:\n{err_detail}"):
+                                continue
+                            fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a Rust error:\n{err_detail}\nFile on disk was NOT modified."
+                            if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                            fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                            return fail_msg
+                    finally:
+                        shutil.rmtree(rs_scratch, ignore_errors=True)
+                else:
+                    # Prefer enclosing Cargo project (or tools -> sandbox *_project Cargo root) over standalone rustc
+                    cargo_root = None
+                    cur_dir = os.path.dirname(real_target)
+                    while cur_dir and os.path.commonpath([cur_dir, WORKSPACE_DIR]) == WORKSPACE_DIR:
+                        if os.path.exists(os.path.join(cur_dir, "Cargo.toml")):
+                            cargo_root = cur_dir
+                            break
+                        parent_dir = os.path.dirname(cur_dir)
+                        if parent_dir == cur_dir:
+                            break
+                        cur_dir = parent_dir
+                    if cargo_root is None and os.path.commonpath([real_target, TOOLS_DIR]) == TOOLS_DIR:
+                        stem = os.path.splitext(os.path.basename(real_target))[0]
+                        cand_proj = os.path.join(SANDBOX_DIR, f"{stem}_project")
+                        if os.path.exists(os.path.join(cand_proj, "Cargo.toml")):
+                            cargo_root = cand_proj
+
+                    if cargo_root is not None:
+                        rs_scratch = os.path.join(SANDBOX_DIR, f".edit_rust_{os.getpid()}_{uuid.uuid4().hex[:8]}")
+                        try:
+                            shutil.copytree(cargo_root, rs_scratch, ignore=shutil.ignore_patterns("target"))
+                            rel_target = os.path.relpath(real_target, cargo_root) if os.path.commonpath([real_target, cargo_root]) == cargo_root else os.path.join("src", "main.rs")
+                            dest_rs = os.path.join(rs_scratch, rel_target)
+                            os.makedirs(os.path.dirname(dest_rs), exist_ok=True)
+                            with open(dest_rs, "w", encoding="utf-8") as rf:
+                                rf.write(updated_code)
+                            chk_res = await asyncio.to_thread(subprocess.run, ["cargo", "check", "-q"], cwd=rs_scratch, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                            if chk_res.returncode != 0:
+                                err_detail = (chk_res.stderr or chk_res.stdout or "Rust cargo check failed").strip()
+                                if _queue_retry(f"Rust error:\n{err_detail}"):
+                                    continue
+                                fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a Rust error:\n{err_detail}\nFile on disk was NOT modified."
+                                if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                                fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                                return fail_msg
+                        finally:
+                            shutil.rmtree(rs_scratch, ignore_errors=True)
+                    else:
+                        tmp_rs = os.path.join(SANDBOX_DIR, f".edit_check_{os.getpid()}_{uuid.uuid4().hex[:8]}.rs")
+                        tmp_rmeta = f"{tmp_rs}.rmeta"
+                        try:
+                            with open(tmp_rs, "w", encoding="utf-8") as tf:
+                                tf.write(updated_code)
+                            chk_res = await asyncio.to_thread(
+                                subprocess.run,
+                                ["rustc", "--crate-type", "bin", "--emit=metadata", "-o", tmp_rmeta, tmp_rs],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                timeout=30,
+                            )
+                            if chk_res.returncode != 0:
+                                err_detail = (chk_res.stderr or chk_res.stdout or "Rust syntax validation failed").strip()
+                                if _queue_retry(f"Rust error:\n{err_detail}"):
+                                    continue
+                                fail_msg = f"SYSTEM ERROR: Code edit aborted because it introduces a Rust error:\n{err_detail}\nFile on disk was NOT modified."
+                                if coder_thinking: fail_msg += f"\n<___CODER_THOUGHTS___>\n{coder_thinking}\n</___CODER_THOUGHTS___>"
+                                fail_msg += f"\n<___CODER_CODE___>\n{raw_json_str}\n</___CODER_CODE___>"
+                                return fail_msg
+                        finally:
+                            for p_del in (tmp_rs, tmp_rmeta):
+                                if os.path.exists(p_del):
+                                    try: os.remove(p_del)
+                                    except Exception: pass
+
+            break
 
         # Archive backup snapshot
+        archive_dir = "/app/workspace/archive"
+        os.makedirs(archive_dir, exist_ok=True)
         filename = os.path.basename(real_target)
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S_%f")
-        backup_path = f"/app/workspace/archive/{filename}.{timestamp}.edit.bak"
+        backup_path = os.path.join(archive_dir, f"{filename}.{timestamp}.edit.bak")
         with open(backup_path, "w", encoding="utf-8") as f:
             f.write(current_code)
 
@@ -3487,13 +4763,13 @@ async def edit_code(filepath: str, edit_objective: str) -> str:
         if os.path.exists("/app/workspace/.git"):
             async with _WORKSPACE_STATE_LOCK:
                 try:
-                    proc_add = await asyncio.create_subprocess_exec("git", "add", real_target, cwd=WORKSPACE_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    proc_add = await asyncio.create_subprocess_exec("git", "add", real_target, cwd=WORKSPACE_DIR, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                     await proc_add.communicate()
-                    proc_diff = await asyncio.create_subprocess_exec("git", "diff", "--cached", "--quiet", cwd=WORKSPACE_DIR)
+                    proc_diff = await asyncio.create_subprocess_exec("git", "diff", "--cached", "--quiet", cwd=WORKSPACE_DIR, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                     diff_rc = await proc_diff.wait()
                     if diff_rc != 0:
                         clean_obj = re.sub(r'[\r\n\x00-\x1f]+', ' ', edit_objective).strip()[:40]
-                        proc_commit = await asyncio.create_subprocess_exec("git", "commit", "-m", f"feat(coder): code patch applied ({len(edits_list)} edits) for {clean_obj}", cwd=WORKSPACE_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                        proc_commit = await asyncio.create_subprocess_exec("git", "commit", "-m", f"feat(coder): code patch applied ({len(edits_list)} edits) for {clean_obj}", cwd=WORKSPACE_DIR, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                         await proc_commit.communicate()
                 except Exception:
                     pass
@@ -3502,7 +4778,7 @@ async def edit_code(filepath: str, edit_objective: str) -> str:
         blueprint_hint = ""
         for category_data in registry.values():
             for name, t_data in category_data.get("tools", {}).items():
-                if t_data.get("path") == filepath:
+                if os.path.realpath(t_data.get("path", "")) == real_target:
                     lang = t_data.get("language", "python")
                     if lang == "rust":
                         blueprint_hint = "\nREMINDER: This is a Rust asset. You MUST copy this updated file from tools into your sandbox Cargo project structure (src/main.rs) and re-run compilation."
@@ -3545,12 +4821,22 @@ Search Syntax Example:
   search_text_to_embed="My search query"
 """
 
-@mcp.tool(description=db_tool_desc)
-async def query_sqlite_db(db_path: str, query: str, parameters: list = None, search_text_to_embed: str = None) -> str:
+@mcp.tool(
+    description=db_tool_desc,
+    annotations={
+        "title": "Query SQLite Database",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    }
+)
+async def query_sqlite_db(db_path: str, query: str, parameters: Optional[list] = None, search_text_to_embed: Optional[str] = None) -> str:
 
-    # Validate database path is inside workspace
-    resolved_db = os.path.abspath(db_path)
-    if not (resolved_db == "/app/workspace" or resolved_db.startswith("/app/workspace/")):
+    # Validate database path is inside workspace (resolving symlinks to prevent workspace escape)
+    resolved_db = os.path.realpath(db_path)
+    real_ws = os.path.realpath(WORKSPACE_DIR)
+    if os.path.commonpath([resolved_db, real_ws]) != real_ws:
         return "SYSTEM ERROR: Database path must be inside /app/workspace"
 
     conn = None
@@ -3565,7 +4851,7 @@ async def query_sqlite_db(db_path: str, query: str, parameters: list = None, sea
             
             # Log embedding token usage with fallback
             tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else len(tokenizer.encode(search_text_to_embed))
-            config.log_token_usage(STATE_DIR, "embedding", tokens_in, 0, 0)
+            await _log_token_usage_async("embedding", tokens_in, 0, 0)
             
             embedding_vector = response.data[0].embedding
             vector_blob = array.array('f', embedding_vector).tobytes()
@@ -3586,27 +4872,35 @@ async def query_sqlite_db(db_path: str, query: str, parameters: list = None, sea
         def _exec_sqlite():
             c = None
             try:
-                db_dir = os.path.dirname(db_path)
+                db_dir = os.path.dirname(resolved_db)
                 if db_dir:
                     os.makedirs(db_dir, exist_ok=True)
                     
-                c = sqlite3.connect(db_path)
+                c = sqlite3.connect(resolved_db)
                 c.set_authorizer(sqlite_authorizer)
                 c.execute("PRAGMA journal_mode=WAL")
                 c.enable_load_extension(True)
                 sqlite_vec.load(c)
+                c.enable_load_extension(False)
                 c.row_factory = sqlite3.Row
                 cursor = c.cursor()
                 
                 is_bulk_operation = False
                 is_multi_statement = False
                 multi_stmt_rowcount = 0
+                last_select_rows = None
                 
                 try:
                     if parameters:
-                        if len(parameters) > 0 and isinstance(parameters[0], list):
-                            cursor.executemany(query, parameters)
-                            is_bulk_operation = True
+                        if len(parameters) > 0 and isinstance(parameters[0], (list, tuple)):
+                            q_placeholders = query.count("?")
+                            has_multi_row_values = bool(re.search(r'\bvalues\s*\([^)]*\)\s*,', query, re.IGNORECASE))
+                            if has_multi_row_values and all(isinstance(r, (list, tuple)) for r in parameters) and q_placeholders == sum(len(r) for r in parameters) and len(parameters[0]) < q_placeholders:
+                                flat_params = [val for row in parameters for val in row]
+                                cursor.execute(query, flat_params)
+                            else:
+                                cursor.executemany(query, parameters)
+                                is_bulk_operation = True
                         else:
                             cursor.execute(query, parameters)
                     else:
@@ -3632,7 +4926,9 @@ async def query_sqlite_db(db_path: str, query: str, parameters: list = None, sea
                                 is_multi_statement = True
                                 for stmt in statements:
                                     cursor.execute(stmt)
-                                    if cursor.description is None and cursor.rowcount and cursor.rowcount > 0:
+                                    if cursor.description is not None:
+                                        last_select_rows = cursor.fetchall()
+                                    elif cursor.rowcount and cursor.rowcount > 0:
                                         multi_stmt_rowcount += cursor.rowcount
                             else:
                                 raise e
@@ -3642,11 +4938,20 @@ async def query_sqlite_db(db_path: str, query: str, parameters: list = None, sea
                         c.rollback()
                     raise db_exec_error
                                 
-                if is_bulk_operation or cursor.description is None:
-                    rowcount = multi_stmt_rowcount if is_multi_statement else cursor.rowcount
-                    res_str = f"Operation executed successfully. Rows affected/processed: {rowcount}"
-                else:
+                rows = None
+                if is_bulk_operation:
+                    res_str = f"Operation executed successfully. Rows affected/processed: {cursor.rowcount}"
+                elif is_multi_statement:
+                    if last_select_rows is not None:
+                        rows = last_select_rows
+                    else:
+                        res_str = f"Operation executed successfully. Rows affected/processed: {multi_stmt_rowcount}"
+                elif cursor.description is not None:
                     rows = cursor.fetchall()
+                else:
+                    res_str = f"Operation executed successfully. Rows affected/processed: {cursor.rowcount}"
+
+                if rows is not None:
                     if not rows:
                         res_str = "Query executed successfully. 0 rows returned."
                     else:
@@ -3691,7 +4996,15 @@ async def query_sqlite_db(db_path: str, query: str, parameters: list = None, sea
         return f"SYSTEM ERROR: Database Exception on query [{clean_q}]: {str(e)}"
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Batch Generate Vector Embeddings",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
 async def batch_generate_embeddings(
     db_path: str,
     vec_table: Optional[str] = None,
@@ -3718,35 +5031,65 @@ async def batch_generate_embeddings(
     if not re.match(r'^[a-zA-Z0-9_]+$', effective_vec_table):
         return "SYSTEM ERROR: Invalid characters detected in table name parameters."
     
-    # Validate database path is inside workspace
-    resolved_db = os.path.abspath(db_path)
-    if not (resolved_db == "/app/workspace" or resolved_db.startswith("/app/workspace/")):
+    # Validate database path is inside workspace (resolving symlinks to prevent workspace escape)
+    resolved_db = os.path.realpath(db_path)
+    real_ws = os.path.realpath(WORKSPACE_DIR)
+    if os.path.commonpath([resolved_db, real_ws]) != real_ws:
         return "SYSTEM ERROR: Database path must be inside /app/workspace"
 
     if not source_query.strip().upper().startswith("SELECT"):
         return "SYSTEM ERROR: 'source_query' must be a SELECT statement."
         
-    conn = None # Initialize empty so the finally block doesn't crash
+    def _open_vec_conn():
+        c = sqlite3.connect(resolved_db, timeout=30.0)
+        c.set_authorizer(sqlite_authorizer)
+        c.execute("PRAGMA journal_mode=WAL")
+        c.enable_load_extension(True)
+        sqlite_vec.load(c)
+        c.enable_load_extension(False)
+        return c
+
+    def _fetch_source_rows():
+        c = None
+        try:
+            c = _open_vec_conn()
+            cur = c.cursor()
+            cur.execute(source_query)
+            fetched = cur.fetchall()
+            cols = [d[0] for d in cur.description] if cur.description else []
+            return fetched, cols
+        finally:
+            if c:
+                c.close()
+
+    def _write_embedding_batch(pairs: list[tuple]):
+        c = None
+        try:
+            c = _open_vec_conn()
+            cur = c.cursor()
+            for rowid, vector_blob in pairs:
+                try:
+                    cur.execute(f"INSERT INTO {effective_vec_table}(rowid, embedding) VALUES (?, ?)", (rowid, vector_blob))
+                except (sqlite3.IntegrityError, sqlite3.OperationalError) as insert_err:
+                    if "UNIQUE constraint failed" in str(insert_err):
+                        cur.execute(f"UPDATE {effective_vec_table} SET embedding = ? WHERE rowid = ?", (vector_blob, rowid))
+                    else:
+                        raise insert_err
+            c.commit()
+            return len(pairs)
+        finally:
+            if c:
+                c.close()
 
     try:
-        # 1. Connect and LOAD THE VECTOR EXTENSION IMMEDIATELY
-        conn = sqlite3.connect(db_path)
-        conn.set_authorizer(sqlite_authorizer)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.enable_load_extension(True)
-        sqlite_vec.load(conn)
-        cursor = conn.cursor()
-        
-        # Now it is safe to execute queries that reference virtual vec0 tables!
-        cursor.execute(source_query)
-        rows = cursor.fetchall()
-        
+        # 1. Read source rows in a worker thread and release DB connection immediately before API calls
+        rows, col_names = await asyncio.to_thread(_fetch_source_rows)
+
         if not rows:
             return "SUCCESS: source_query returned 0 rows. Nothing to embed."
-            
+
         rowids = []
         texts_to_embed = []
-        col_names = [d[0] for d in cursor.description] if cursor.description else []
         for row in rows:
             if text_template:
                 if len(row) < 1:
@@ -3762,8 +5105,8 @@ async def batch_generate_embeddings(
                     return f"SYSTEM ERROR: source_query must return exactly 2 columns (id, text). Yours returned {len(row)}."
                 rowids.append(row[0])
                 texts_to_embed.append(str(row[1]))
-            
-        # 2. Generate Embeddings via API in safe chunks of 128
+
+        # 2. Generate Embeddings via API in safe chunks of 128 without holding any DB write lock
         BATCH_SIZE = 128
         inserted_count = 0
         total_tokens_in = 0
@@ -3782,30 +5125,29 @@ async def batch_generate_embeddings(
             else:
                 total_tokens_in += sum(len(tokenizer.encode(t)) for t in chunk_texts)
 
-            # Insert batch into vec table
+            batch_pairs = []
             for i, rowid in enumerate(chunk_rowids):
                 embedding_vector = response.data[i].embedding
                 vector_blob = array.array('f', embedding_vector).tobytes()
-                try:
-                    cursor.execute(f"INSERT INTO {effective_vec_table}(rowid, embedding) VALUES (?, ?)", (rowid, vector_blob))
-                except (sqlite3.IntegrityError, sqlite3.OperationalError) as insert_err:
-                    if "UNIQUE constraint failed" in str(insert_err):
-                        cursor.execute(f"UPDATE {effective_vec_table} SET embedding = ? WHERE rowid = ?", (vector_blob, rowid))
-                    else:
-                        raise insert_err
-                inserted_count += 1
+                batch_pairs.append((rowid, vector_blob))
 
-        config.log_token_usage(STATE_DIR, "embedding", total_tokens_in, 0, 0)
-        conn.commit()
+            inserted_count += await asyncio.to_thread(_write_embedding_batch, batch_pairs)
+
+        await _log_token_usage_async("embedding", total_tokens_in, 0, 0)
         return f"SUCCESS: Natively extracted and embedded {inserted_count} rows into '{effective_vec_table}'."
-        
+
     except Exception as e:
         return f"SYSTEM ERROR: Batch Embedding Failed. {str(e)}"
-    finally:
-        if conn:
-            conn.close() # GUARANTEES the lock is released!
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Search the Web",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
 async def search_web(query: str, max_results: int = 5) -> str:
     """Searches the web using a stealth browser to find relevant URLs and snippets.
     ALWAYS use this tool first to find factual URLs before using fetch_webpage.
@@ -3817,29 +5159,62 @@ async def search_web(query: str, max_results: int = 5) -> str:
     try:
         # Spin up the exact same stealth browser you use for fetch_webpage
         async with Stealth().use_async(async_playwright()) as p:
-            browser = await p.chromium.launch(
-                headless=True, 
-                args=[
-                    '--no-sandbox', 
-                    '--disable-setuid-sandbox', 
-                    '--disable-dev-shm-usage',
-                    '--disable-blink-features=AutomationControlled' 
-                ]
-            )
-            try:
-                context = await browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    viewport={"width": 1920, "height": 1080},
-                    locale="en-US"
+            async with httpx.AsyncClient(
+                timeout=20.0,
+                follow_redirects=True,
+                transport=_make_ssrf_safe_transport(True),
+                event_hooks={"response": [_make_redirect_hook(True)]},
+            ) as ssrf_http:
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=[
+                        '--no-sandbox',
+                        '--disable-setuid-sandbox',
+                        '--disable-dev-shm-usage',
+                        '--disable-blink-features=AutomationControlled',
+                        '--disable-features=WebRTC',
+                        '--dns-prefetch-disable',
+                    ]
                 )
-                
-                page = await context.new_page()
-                
-                # Navigate to the search page
-                await page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                html_content = await page.content()
-            finally:
-                await browser.close()
+                context = None
+                page = None
+                try:
+                    context = await browser.new_context(
+                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        viewport={"width": 1920, "height": 1080},
+                        locale="en-US",
+                        service_workers="block",
+                    )
+                    await _attach_playwright_ssrf_guards(context, ssrf_http, block_non_document=True)
+                    page = await context.new_page()
+
+                    # Navigate to the search page
+                    await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                    html_content = await page.content()
+                finally:
+                    if page is not None:
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
+                    if context is not None:
+                        try:
+                            if hasattr(context, "unroute_all"):
+                                try:
+                                    await asyncio.wait_for(context.unroute_all(behavior="wait"), timeout=3.0)
+                                except Exception:
+                                    await context.unroute_all(behavior="ignoreErrors")
+                        except Exception:
+                            pass
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0)
             
         # Parse the raw HTML using BeautifulSoup
         soup = BeautifulSoup(html_content, 'html.parser')
@@ -3905,32 +5280,133 @@ def is_safe_web_url(url: str) -> tuple[bool, str]:
         if not hostname:
             return False, "Missing hostname in URL."
             
-        lower_host = hostname.lower()
-        if lower_host in ("localhost", "host.containers.internal", "host.docker.internal"):
+        lower_host = hostname.lower().strip("[]").rstrip(".")
+        if lower_host in HOST_ALIASES or lower_host in ("localhost", "host.containers.internal", "host.wsl.internal", "host.docker.internal"):
             return False, f"Host alias '{hostname}' is restricted."
 
         try:
-            addr_info = socket.getaddrinfo(hostname, None)
+            addr_info = socket.getaddrinfo(lower_host, None)
         except socket.gaierror as e:
             return False, f"DNS resolution failed for '{hostname}': {str(e)}"
 
         for _, _, _, _, sockaddr in addr_info:
-            ip = ipaddress.ip_address(sockaddr[0])
-            if (
-                ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_reserved
-                or ip.is_multicast
-            ):
-                return False, f"Target resolves to restricted private/internal IP ({sockaddr[0]})."
+            raw_ip = sockaddr[0].split("%", 1)[0]
+            ip = _unwrap_ip(ipaddress.ip_address(raw_ip))
+            if _is_non_global_or_internal_ip(ip):
+                return False, f"Target resolves to restricted non-global/internal IP ({ip})."
 
         return True, ""
     except Exception as e:
         return False, f"Invalid URL: {str(e)}"
 
 
-@mcp.tool()
+def _make_playwright_ssrf_route_handler(ssrf_http: httpx.AsyncClient, block_non_document: bool = False):
+    """Returns a Playwright route handler that fulfills HTTP(S) requests exclusively through our
+    DNS-pinning SSRF httpx client (eliminating Chromium's separate DNS-rebinding lookup)."""
+    async def _safe_abort(route):
+        try:
+            await route.abort()
+        except Exception:
+            pass
+
+    async def _safe_continue(route):
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
+    async def _safe_fulfill(route, status: int, headers: dict, body: bytes):
+        try:
+            await route.fulfill(status=status, headers=headers, body=body)
+        except Exception:
+            pass
+
+    async def _route_handler(route):
+        if block_non_document and (getattr(route.request, "resource_type", "") or "").lower() in ("image", "media", "font", "stylesheet"):
+            await _safe_abort(route)
+            return
+        req_url = route.request.url or ""
+        low_req = req_url.strip().lower()
+        if low_req.startswith(("data:", "blob:", "about:")):
+            await _safe_continue(route)
+            return
+        if not low_req.startswith(("http://", "https://")):
+            await _safe_abort(route)
+            return
+        req_safe, _ = await asyncio.to_thread(is_safe_web_url, req_url)
+        if not req_safe or ssrf_http.is_closed:
+            await _safe_abort(route)
+            return
+        try:
+            skip_req_headers = {"host", "content-length", "accept-encoding", "connection", "transfer-encoding", "upgrade"}
+            fwd_headers = {
+                k: v for k, v in (route.request.headers or {}).items()
+                if not k.startswith(":") and k.lower() not in skip_req_headers
+            }
+            method = (route.request.method or "GET").upper()
+            body = None
+            if method not in ("GET", "HEAD"):
+                try:
+                    body = route.request.post_data_buffer
+                except Exception:
+                    body = None
+            resp = await ssrf_http.request(method, req_url, headers=fwd_headers, content=body)
+            skip_resp_headers = {"content-encoding", "transfer-encoding", "content-length", "connection"}
+            resp_headers = {
+                k: v for k, v in resp.headers.items()
+                if k.lower() not in skip_resp_headers
+            }
+            await _safe_fulfill(route, resp.status_code, resp_headers, resp.content)
+        except Exception:
+            await _safe_abort(route)
+    return _route_handler
+
+
+async def _attach_playwright_ssrf_guards(target, ssrf_http: httpx.AsyncClient, block_non_document: bool = False):
+    """Attaches SSRF-pinned HTTP(S) routing and blocks all WebSocket connections on a Playwright context or page."""
+    await target.route("**/*", _make_playwright_ssrf_route_handler(ssrf_http, block_non_document=block_non_document))
+    if hasattr(target, "route_web_socket"):
+        async def _block_ws(ws):
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        await target.route_web_socket("**/*", _block_ws)
+
+
+async def _playwright_ssrf_route_handler(route):
+    """Fallback Playwright route filter blocking internal/host IPs and unsafe schemes on all requests."""
+    req_url = route.request.url or ""
+    low_req = req_url.strip().lower()
+    if low_req.startswith(("http://", "https://")):
+        req_safe, _ = await asyncio.to_thread(is_safe_web_url, req_url)
+        if not req_safe:
+            try:
+                await route.abort()
+            except Exception:
+                pass
+            return
+    elif not low_req.startswith(("data:", "blob:", "about:")):
+        try:
+            await route.abort()
+        except Exception:
+            pass
+        return
+    try:
+        await route.continue_()
+    except Exception:
+        pass
+
+
+@mcp.tool(
+    annotations={
+        "title": "Fetch Webpage Content",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
 async def fetch_webpage(url: str) -> str:
     """Fetches a webpage using a headless Chromium browser to render JavaScript, 
     and returns ONLY the clean, readable text. 
@@ -3942,45 +5418,69 @@ async def fetch_webpage(url: str) -> str:
 
     try:
         async with Stealth().use_async(async_playwright()) as p:
-            # Launch chromium natively in headless mode with container-safe flags
-            browser = await p.chromium.launch(
-                headless=True, 
-                args=[
-                    '--no-sandbox', 
-                    '--disable-setuid-sandbox', 
-                    '--disable-dev-shm-usage',
-                    '--disable-blink-features=AutomationControlled' 
-                ]
-            )
-            try:
-                # Spoof a realistic Windows Chrome browser
-                context = await browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    viewport={"width": 1920, "height": 1080},
-                    locale="en-US",
-                    timezone_id="America/New_York"
+            async with httpx.AsyncClient(
+                timeout=30.0,
+                follow_redirects=True,
+                transport=_make_ssrf_safe_transport(True),
+                event_hooks={"response": [_make_redirect_hook(True)]},
+            ) as ssrf_http:
+                # Launch chromium natively in headless mode with container-safe flags
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=[
+                        '--no-sandbox',
+                        '--disable-setuid-sandbox',
+                        '--disable-dev-shm-usage',
+                        '--disable-blink-features=AutomationControlled',
+                        '--disable-features=WebRTC',
+                        '--dns-prefetch-disable',
+                    ]
                 )
-                
-                page = await context.new_page()
-                
-                # Protect against redirect SSRF to internal/host IPs
-                async def filter_navigation(route):
-                    if route.request.is_navigation_request():
-                        req_safe, _ = await asyncio.to_thread(is_safe_web_url, route.request.url)
-                        if not req_safe:
-                            await route.abort()
-                            return
-                    await route.continue_()
+                context = None
+                page = None
+                try:
+                    # Spoof a realistic Windows Chrome browser
+                    context = await browser.new_context(
+                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        viewport={"width": 1920, "height": 1080},
+                        locale="en-US",
+                        timezone_id="America/New_York",
+                        service_workers="block",
+                    )
 
-                await page.route("**/*", filter_navigation)
-                            
-                # Navigate and wait for the page to finish loading its network requests (JS rendering)
-                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                            
-                # Extract the raw HTML after JS has executed
-                html_content = await page.content()
-            finally:
-                await browser.close()
+                    # Protect against navigation, DNS-rebinding, ServiceWorkers, popups, WebSockets, and fetch/XHR SSRF
+                    await _attach_playwright_ssrf_guards(context, ssrf_http)
+                    page = await context.new_page()
+
+                    # Navigate and wait for the page to finish loading its network requests (JS rendering)
+                    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+                    # Extract the raw HTML after JS has executed
+                    html_content = await page.content()
+                finally:
+                    if page is not None:
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
+                    if context is not None:
+                        try:
+                            if hasattr(context, "unroute_all"):
+                                try:
+                                    await asyncio.wait_for(context.unroute_all(behavior="wait"), timeout=3.0)
+                                except Exception:
+                                    await context.unroute_all(behavior="ignoreErrors")
+                        except Exception:
+                            pass
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0)
             
             # Use BeautifulSoup to aggressively strip out layout garbage
             soup = BeautifulSoup(html_content, 'html.parser')
@@ -4037,17 +5537,25 @@ async def fetch_webpage(url: str) -> str:
         return f"Failed to fetch {url}. Error: {str(e)}"
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Analyze Files with Analyst LLM",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    }
+)
 async def analyze_files(
     filepaths: list[str], 
     instruction: str,
     start_line: int = 1,
-    max_lines: int = None,
+    max_lines: Optional[int] = None,
     tail_mode: bool = False,
-    max_chars: int = None,
-    filter_pattern: str = None,
+    max_chars: Optional[int] = None,
+    filter_pattern: Optional[str] = None,
     context_lines: int = 2,
-    output_filepath: str = None
+    output_filepath: Optional[str] = None
 ) -> str:
     """Delegates the analysis of multiple massive text files, logs, images, audio, video, or PDFs to the Analyst LLM.
     Use this to prevent large files from blowing out your context window, or to compare multiple files.
@@ -4070,7 +5578,9 @@ async def analyze_files(
 
     resolved_out = None
     if output_filepath and str(output_filepath).strip():
-        resolved_out = os.path.realpath(str(output_filepath).strip())
+        raw_out = str(output_filepath).strip()
+        candidate_out = raw_out if os.path.isabs(raw_out) else os.path.join(WORKSPACE_DIR, raw_out.lstrip("/"))
+        resolved_out = os.path.realpath(candidate_out)
         allowed_out = [os.path.realpath(OUTPUTS_DIR), os.path.realpath(SANDBOX_DIR)]
         if not any(os.path.commonpath([resolved_out, r]) == r for r in allowed_out):
             return "SYSTEM ERROR: 'output_filepath' in analyze_files must be inside /app/workspace/outputs or /app/workspace/sandbox."
@@ -4079,18 +5589,26 @@ async def analyze_files(
     if isinstance(filepaths, str):
         filepaths = [filepaths]
 
-    api_args = analyst_profile["api_params"].copy()
-    api_args["model"] = analyst_profile["model"]
+    api_args = _build_api_args(analyst_profile, [])
     
     # We build a multi-part message array
     user_content = [{"type": "text", "text": f"Instruction: {instruction}\n\n"}]
     truncated_files_info = []
     
     try:
-        # Pre-flight check: if all requested existing files are empty (0 bytes), return immediately
-        existing_files = [f for f in filepaths if os.path.exists(f) and not os.path.isdir(f)]
-        if existing_files and all(os.path.getsize(f) == 0 for f in existing_files):
-            file_names = ", ".join([os.path.basename(f) for f in existing_files])
+        allowed_roots = [d for d in [WORKSPACE_DIR, "/app/workspace", "/app/host_input", "/app"] if os.path.exists(d)]
+        safe_existing_files = []
+        for raw_f in filepaths:
+            fp_str = raw_f.strip() if isinstance(raw_f, str) else str(raw_f)
+            r_fp = os.path.realpath(fp_str)
+            if allowed_roots and not any(os.path.commonpath([r_fp, d]) == d for d in allowed_roots):
+                continue
+            if os.path.exists(r_fp) and not os.path.isdir(r_fp):
+                safe_existing_files.append(r_fp)
+
+        # Pre-flight check: if all requested existing files inside safe bounds are empty (0 bytes), return immediately
+        if safe_existing_files and all(os.path.getsize(f) == 0 for f in safe_existing_files):
+            file_names = ", ".join([os.path.basename(f) for f in safe_existing_files])
             return f"SYSTEM NOTICE: Target file(s) [{file_names}] are currently 0 bytes (empty). No content or tracebacks exist to analyze."
 
         # Dynamically scale the per-file ingestion budget based on Analyst profile capacity (80% safe ceiling)
@@ -4099,11 +5617,10 @@ async def analyze_files(
         
         available_text_tokens = max(10000, safe_budget - 5000)
         total_char_budget = int(available_text_tokens * 3.2)  # Conservative 3.2 chars/token
-        num_text_files = max(1, len([f for f in filepaths if os.path.exists(f) and not os.path.isdir(f) and not (mimetypes.guess_type(f)[0] and (mimetypes.guess_type(f)[0].startswith('image/') or mimetypes.guess_type(f)[0].startswith('audio/') or mimetypes.guess_type(f)[0].startswith('video/')))]))
-        allocated_chars = max(40000, min(280000, total_char_budget // num_text_files))
+        num_text_files = max(1, len([f for f in safe_existing_files if not (mimetypes.guess_type(f)[0] and (mimetypes.guess_type(f)[0].startswith('image/') or mimetypes.guess_type(f)[0].startswith('audio/') or mimetypes.guess_type(f)[0].startswith('video/')))]))
+        allocated_chars = max(1000, min(280000, total_char_budget // num_text_files))
         effective_max_chars = max_chars if (max_chars and max_chars > 0) else allocated_chars
 
-        allowed_roots = [d for d in [WORKSPACE_DIR, "/app/workspace", "/app/host_input", "/app"] if os.path.exists(d)]
         for raw_path in filepaths:
             filepath = raw_path.strip() if isinstance(raw_path, str) else str(raw_path)
             resolved_fp = os.path.realpath(filepath)
@@ -4143,12 +5660,13 @@ async def analyze_files(
 
             elif is_video:
                 # --- VIDEO PIPELINE (Sample keyframe via ffmpeg) ---
-                thumb_path = os.path.join(SANDBOX_DIR, f".thumb_{filename}.jpg")
+                thumb_path = os.path.join(SANDBOX_DIR, f".thumb_{uuid.uuid4().hex[:8]}_{filename}.jpg")
                 video_meta = ""
                 try:
-                    probe = subprocess.run(
+                    probe = await asyncio.to_thread(
+                        subprocess.run,
                         ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_name,width,height", "-of", "default=noprint_wrappers=1", filepath],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10
                     )
                     if probe.returncode == 0 and probe.stdout.strip():
                         video_meta = f"Metadata: {probe.stdout.strip().replace(chr(10), ', ')}"
@@ -4157,34 +5675,43 @@ async def analyze_files(
 
                 try:
                     os.makedirs(SANDBOX_DIR, exist_ok=True)
-                    subprocess.run(
-                        ["ffmpeg", "-y", "-ss", "00:00:01", "-i", filepath, "-vframes", "1", "-q:v", "2", thumb_path],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ["ffmpeg", "-nostdin", "-y", "-ss", "00:00:01", "-i", filepath, "-vframes", "1", "-q:v", "2", thumb_path],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20
                     )
                 except Exception:
                     pass
 
-                if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-                    with open(thumb_path, "rb") as tf:
-                        b64_thumb = base64.b64encode(tf.read()).decode('utf-8')
-                    header = f"\n--- VIDEO: {filename} (Keyframe sampled at 1s via ffmpeg) ---"
-                    if video_meta:
-                        header += f"\n[{video_meta}]"
-                    user_content.append({"type": "text", "text": header})
-                    user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_thumb}"}})
-                else:
-                    user_content.append({
-                        "type": "text",
-                        "text": f"\n--- VIDEO: {filename} ({file_size:,} bytes) ---\n[NOTICE: Video file detected. {video_meta} No image keyframe could be extracted.]"
-                    })
+                try:
+                    if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+                        with open(thumb_path, "rb") as tf:
+                            b64_thumb = base64.b64encode(tf.read()).decode('utf-8')
+                        header = f"\n--- VIDEO: {filename} (Keyframe sampled at 1s via ffmpeg) ---"
+                        if video_meta:
+                            header += f"\n[{video_meta}]"
+                        user_content.append({"type": "text", "text": header})
+                        user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_thumb}"}})
+                    else:
+                        user_content.append({
+                            "type": "text",
+                            "text": f"\n--- VIDEO: {filename} ({file_size:,} bytes) ---\n[NOTICE: Video file detected. {video_meta} No image keyframe could be extracted.]"
+                        })
+                finally:
+                    if os.path.exists(thumb_path):
+                        try:
+                            os.remove(thumb_path)
+                        except OSError:
+                            pass
 
             elif is_audio:
                 # --- AUDIO PIPELINE (Metadata + Whisper transcription routing notice) ---
                 audio_meta = ""
                 try:
-                    probe = subprocess.run(
+                    probe = await asyncio.to_thread(
+                        subprocess.run,
                         ["ffprobe", "-v", "error", "-show_entries", "format=duration,bit_rate:stream=codec_name,channels,sample_rate", "-of", "default=noprint_wrappers=1", filepath],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10
                     )
                     if probe.returncode == 0 and probe.stdout.strip():
                         audio_meta = f"Metadata: {probe.stdout.strip().replace(chr(10), ', ')}"
@@ -4201,10 +5728,14 @@ async def analyze_files(
 
             elif is_pdf:
                 # --- PDF PIPELINE (Auto-extract text via pdftotext / pypdf) ---
-                extracted_txt_path = os.path.join(SANDBOX_DIR, f".extracted_{filename}.txt")
+                extracted_txt_path = os.path.join(SANDBOX_DIR, f".extracted_{uuid.uuid4().hex[:8]}_{filename}.txt")
                 extracted_text = ""
                 try:
-                    res = subprocess.run(["pdftotext", filepath, "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+                    res = await asyncio.to_thread(
+                        subprocess.run,
+                        ["pdftotext", filepath, "-"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30
+                    )
                     if res.returncode == 0 and res.stdout.strip():
                         extracted_text = res.stdout
                 except Exception:
@@ -4285,6 +5816,11 @@ async def analyze_files(
                         content = coverage_header + content + f"\n... [END OF INGESTED SLICE (lines {start_idx}–{end_idx} of {total_lines:,})] ..."
 
                     user_content.append({"type": "text", "text": f"\n--- PDF DOCUMENT (EXTRACTED TEXT): {filename} ---\n{content}\n"})
+                if os.path.exists(extracted_txt_path):
+                    try:
+                        os.remove(extracted_txt_path)
+                    except OSError:
+                        pass
 
             else:
                 # --- TEXT PIPELINE ---
@@ -4388,18 +5924,19 @@ async def analyze_files(
         # Call the Analyst Model
         logger.info(f"[analyze_files] Delegating analysis of {[os.path.basename(f) for f in filepaths]}")
         response = await analyst_client.chat.completions.create(**api_args)
-        analyst_thinking, raw_analyst_content = extract_thinking_and_content(response.choices[0].message)
-        finish_reason = getattr(response.choices[0], 'finish_reason', None) if response.choices else None
+        first_analyst_choice = _first_choice(response, "Analyst")
+        analyst_thinking, raw_analyst_content = extract_thinking_and_content(first_analyst_choice.message)
+        finish_reason = getattr(first_analyst_choice, 'finish_reason', None)
         if finish_reason == "length":
             logger.warning(f"[analyze_files] Analyst generation was truncated by max_tokens limit")
         
         # Log token usage with fallback
         tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else get_payload_tokens(api_args["messages"])
         tokens_out = response.usage.completion_tokens if (response.usage and response.usage.completion_tokens) else (len(tokenizer.encode(raw_analyst_content)) if tokenizer else len(raw_analyst_content) // 4)
-        thinking_tokens = getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
+        thinking_tokens = (getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
         if thinking_tokens == 0 and analyst_thinking:
             thinking_tokens = len(analyst_thinking) // 4
-        config.log_token_usage(STATE_DIR, "analyst", tokens_in, tokens_out, thinking_tokens)
+        await _log_token_usage_async("analyst", tokens_in, tokens_out, thinking_tokens)
         
         file_list = ", ".join([os.path.basename(f) for f in filepaths])
         saved_out_note = ""
@@ -4410,15 +5947,28 @@ async def analyze_files(
             if resolved_out.lower().endswith(".json") and clean_out.startswith("```"):
                 clean_out = re.sub(r"^```[a-zA-Z0-9_+-]*[ \t]*\r?\n?", "", clean_out)
                 clean_out = re.sub(r"\r?\n?```\s*$", "", clean_out).strip()
-            with open(resolved_out, "w", encoding="utf-8") as out_f:
-                out_f.write(clean_out)
-            saved_out_note = f"[Saved Analyst output directly to: '{resolved_out}' ({len(clean_out):,} chars)]\n"
-            ex_summ = f"Analysis saved directly to '{resolved_out}' ({len(clean_out):,} chars)."
-            full_rep = clean_out
-            combined_text = f"{saved_out_note}\n{clean_out}"
+            if not clean_out:
+                saved_out_note = f"[SYSTEM WARNING: Analyst returned empty output; '{resolved_out}' was not written/overwritten.]\n"
+                ex_summ = "Analyst returned empty output; target file untouched."
+                full_rep = ""
+                combined_text = saved_out_note
+            else:
+                backup_note = ""
+                if os.path.exists(resolved_out):
+                    os.makedirs("/app/workspace/archive", exist_ok=True)
+                    ts_bak = datetime.now().strftime("%Y%m%d%H%M%S_%f")
+                    bak_path = os.path.join("/app/workspace/archive", f"{os.path.basename(resolved_out)}.{ts_bak}.bak")
+                    shutil.copy2(resolved_out, bak_path)
+                    backup_note = f" (previous version backed up to archive/{os.path.basename(bak_path)})"
+                with open(resolved_out, "w", encoding="utf-8") as out_f:
+                    out_f.write(clean_out)
+                saved_out_note = f"[Saved Analyst output directly to: '{resolved_out}' ({len(clean_out):,} chars){backup_note}]\n"
+                ex_summ = f"Analysis saved directly to '{resolved_out}' ({len(clean_out):,} chars)."
+                full_rep = clean_out
+                combined_text = f"{saved_out_note}\n{clean_out}"
         else:
             try:
-                report_data = extract_json_payload(raw_analyst_content)
+                report_data = _parse_json_object(raw_analyst_content)
                 ex_summ = report_data.get("executive_summary", "")
                 full_rep = report_data.get("full_report", "")
             except json.JSONDecodeError:
@@ -4485,7 +6035,15 @@ async def analyze_files(
         trace_note = f"\n[SYSTEM: Failure trace saved to '{trace_file}']" if trace_file else ""
         return f"Analyst failed to process files. Error: {str(e)}{trace_note}"
         
-@mcp.tool()
+@mcp.tool(
+    annotations={
+        "title": "Load Workspace Skill",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+)
 def load_skill(skill_name: str = "") -> str:
     """Loads the full instructional blueprint for a given skill.
     If called without a skill_name (or empty string), it lists all available skills and their descriptions.
@@ -4546,8 +6104,16 @@ def load_skill(skill_name: str = "") -> str:
     return f"--- SKILL {status_label}: {safe_name} ---{resource_note}\n{content}\n\n[SYSTEM: You must now strictly follow these instructions.]"
 
 
-@mcp.tool()
-async def create_skill(skill_name: str, objective: str, brain_notes: str, context_filepaths: list[str] = None) -> str:
+@mcp.tool(
+    annotations={
+        "title": "Create Workspace Skill",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    }
+)
+async def create_skill(skill_name: str, objective: str, brain_notes: str, context_filepaths: Optional[list[str]] = None) -> str:
     """Use this immediately after solving a complex problem to permanently document it as a system skill.
     Passes raw notes to the Architect agent, who formats and saves it as a new Skill.
     'context_filepaths' can take target code implementations or terminal output histories to extract instructions from.
@@ -4578,20 +6144,18 @@ async def create_skill(skill_name: str, objective: str, brain_notes: str, contex
         if config.VERBOSITY_MODE != "silent":
             sys.stderr.write(f"\n\033[93m[System: Architect payload is ~{payload_tokens} estimated tokens]\033[0m\n")
 
-        api_args = architect_profile.get("api_params", {}).copy()
-        api_args["model"] = architect_profile["model"]
-        api_args["messages"] = messages
+        api_args = _build_api_args(architect_profile, messages)
 
         response = await architect_client.chat.completions.create(**api_args)
-        architect_thinking, formatted_skill_md = extract_thinking_and_content(response.choices[0].message)
+        architect_thinking, formatted_skill_md = extract_thinking_and_content(_first_choice(response, "Architect").message)
         
         # Log token usage with fallback
         tokens_in = response.usage.prompt_tokens if (response.usage and response.usage.prompt_tokens) else get_payload_tokens(api_args["messages"])
         tokens_out = response.usage.completion_tokens if (response.usage and response.usage.completion_tokens) else (len(tokenizer.encode(formatted_skill_md)) if tokenizer else len(formatted_skill_md) // 4)
-        thinking_tokens = getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
+        thinking_tokens = (getattr(response.usage.completion_tokens_details, 'reasoning_tokens', 0) or 0) if response.usage and hasattr(response.usage, 'completion_tokens_details') and response.usage.completion_tokens_details else 0
         if thinking_tokens == 0 and architect_thinking:
             thinking_tokens = len(architect_thinking) // 4
-        config.log_token_usage(STATE_DIR, "architect", tokens_in, tokens_out, thinking_tokens)
+        await _log_token_usage_async("architect", tokens_in, tokens_out, thinking_tokens)
         
         clean_skill_md = formatted_skill_md.strip()
         # Only unwrap if the entire output was enclosed in top-level markdown fences
@@ -4625,5 +6189,113 @@ async def create_skill(skill_name: str, objective: str, brain_notes: str, contex
         return f"[ARCHITECT ERROR] Failed to generate skill: {str(e)}{trace_note}"
 
 
+def _start_container_localhost_bridges():
+    """Starts a background daemon thread forwarding 127.0.0.1:<port> and ::1:<port>
+    (which also serves host.containers.internal:<port> via --add-host=host.containers.internal:127.0.0.1)
+    inside the container to the WSL2 host's ephemeral bridge port (SMRTK_HOST_GATEWAY_IP:<bridge_port>)
+    for each port in config.WHITELISTED_HOST_PORTS."""
+    import threading
+
+    host_gw_ip = os.environ.pop("SMRTK_HOST_GATEWAY_IP", "10.255.255.254").strip() or "10.255.255.254"
+    bridge_map_raw = os.environ.pop("SMRTK_PORT_BRIDGE_MAP", "").strip()
+    port_map = {}
+    if bridge_map_raw:
+        for item in bridge_map_raw.split(","):
+            if ":" in item:
+                lp, rp = item.split(":", 1)
+                try:
+                    l_port, r_port = int(lp.strip()), int(rp.strip())
+                    if 0 < l_port <= 65535 and 0 < r_port <= 65535 and l_port != 21049:
+                        port_map[l_port] = r_port
+                except (ValueError, TypeError):
+                    continue
+    else:
+        raw_ports = getattr(config, "WHITELISTED_HOST_PORTS", []) or []
+        for p in raw_ports:
+            try:
+                port = int(p)
+                if 0 < port <= 65535 and port != 21049:
+                    port_map[port] = port
+            except (ValueError, TypeError):
+                continue
+
+    if not port_map:
+        return
+
+    ready_evt = threading.Event()
+
+    async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, idle_timeout: float = 1800.0):
+        try:
+            while True:
+                data = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _run_bridges():
+        servers = []
+        conn_sem = asyncio.Semaphore(64)
+        for local_port, remote_port in port_map.items():
+            def _make_handler(target_remote_port: int):
+                async def _handle(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
+                    if conn_sem.locked():
+                        try:
+                            client_writer.close()
+                            await client_writer.wait_closed()
+                        except Exception:
+                            pass
+                        return
+                    async with conn_sem:
+                        try:
+                            up_reader, up_writer = await asyncio.wait_for(
+                                asyncio.open_connection(host_gw_ip, target_remote_port),
+                                timeout=5.0,
+                            )
+                        except Exception:
+                            try:
+                                client_writer.close()
+                                await client_writer.wait_closed()
+                            except Exception:
+                                pass
+                            return
+                        await asyncio.gather(
+                            _pipe_stream(client_reader, up_writer),
+                            _pipe_stream(up_reader, client_writer),
+                            return_exceptions=True,
+                        )
+                return _handle
+
+            handler = _make_handler(remote_port)
+            for loop_ip in ("127.0.0.1", "::1"):
+                try:
+                    srv = await asyncio.start_server(handler, host=loop_ip, port=local_port)
+                    servers.append(srv)
+                except Exception:
+                    continue
+        ready_evt.set()
+        if servers:
+            await asyncio.Event().wait()
+
+    def _thread_main():
+        try:
+            asyncio.run(_run_bridges())
+        except Exception:
+            ready_evt.set()
+
+    t = threading.Thread(target=_thread_main, name="ContainerLocalhostBridge", daemon=True)
+    t.start()
+    ready_evt.wait(timeout=2.0)
+
+
 if __name__ == "__main__":
+    _start_container_localhost_bridges()
     mcp.run()

@@ -247,9 +247,13 @@ def load_indexed_paragraphs(txt_path):
                         seen_parent_sub.add(parent_p)
                 elif key.startswith("Row") and cur_tbl:
                     rnum = key.split()[1]
-                    for rk in (f"{cur_tbl}.R{rnum}", f"{cur_tbl}R{rnum}", f"{cur_tbl}:R{rnum}", f"TABLE {cur_tbl[1:]} R{rnum}"):
+                    for rk in (
+                        f"{cur_tbl}.R{rnum}", f"{cur_tbl}R{rnum}", f"{cur_tbl}:R{rnum}",
+                        f"{cur_tbl}:Row {rnum}", f"{cur_tbl} Row {rnum}",
+                        f"TABLE {cur_tbl[1:]} R{rnum}", f"TABLE {cur_tbl[1:]}:Row {rnum}", f"TABLE {cur_tbl[1:]} Row {rnum}",
+                    ):
                         paras.setdefault(rk, val)
-                    for tk in (cur_tbl, f"TABLE {cur_tbl[1:]}"):
+                    for tk in (cur_tbl, f"TABLE {cur_tbl[1:]}", f"Table {cur_tbl[1:]}"):
                         if tk not in paras:
                             paras[tk] = val
                         elif len(paras[tk]) < 600:
@@ -321,6 +325,8 @@ def normalize_finding(f, idx_fallback=""):
             qp = qp[1:-1].strip()
         elif re.match(r"^\d+(?:\.\d+)?$", qp):
             qp = f"P{qp}"
+        elif re.match(r"^table\s*(\d+)$", qp, re.I):
+            qp = f"T{re.match(r'^table\s*(\d+)$', qp, re.I).group(1)}"
     out["quote_para"] = qp
 
     out["verbatim_quote"] = str(f.get("verbatim_quote") or f.get("quote") or f.get("excerpt") or "")
@@ -436,9 +442,14 @@ def load_extra_para_maps(cover_txt=None, extra_txts=None):
                 stem = re.sub(r"_indexed\.txt$", "", fn.lower())
                 pmap = load_indexed_paragraphs(full_p)
                 prefix_map.setdefault(stem, pmap)
+                prefix_map.setdefault(stem.replace("_", ""), pmap)
                 if stem.startswith("supp"):
-                    prefix_map.setdefault("supp", pmap)
-                    prefix_map.setdefault("supplementary", pmap)
+                    if "supp" not in prefix_map:
+                        prefix_map["supp"] = dict(pmap)
+                        prefix_map["supplementary"] = prefix_map["supp"]
+                    else:
+                        for k_p, v_p in pmap.items():
+                            prefix_map["supp"].setdefault(k_p, v_p)
 
     for item in (extra_txts or []):
         if "=" in item:
@@ -455,8 +466,12 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         sys.exit(__doc__)
 
-    if sys.argv[1] == "--init-template":
-        out_json = sys.argv[2]
+    if "--init-template" in sys.argv:
+        out_json = opt("--out") or opt("--spec") or opt("--init-template")
+        if not out_json or out_json.startswith("-"):
+            pos = [a for a in sys.argv[1:] if not a.startswith("-")]
+            out_json = pos[0] if pos else "report_spec.json"
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
         with open(out_json, "w", encoding="utf-8") as f:
             json.dump(TEMPLATE_JSON, f, indent=2, ensure_ascii=False)
         print(f"Wrote starter JSON template to {out_json}")
@@ -677,6 +692,47 @@ def main():
     with open(out_html, "w", encoding="utf-8") as f:
         f.write("\n".join(parts))
     print(f"Compiled self-contained HTML report: {out_html} ({total_findings} findings)")
+
+    # Post-build counterpart check so the agent never stops after HTML generation with missing *_AUDITED.docx / *_AUDITED.pdf
+    out_dir = os.path.dirname(os.path.abspath(out_html))
+    if os.path.basename(out_html) != "MANUSCRIPT_AUDIT_REPORT.html":
+        print(
+            f"  !! [NAMING REMINDER]: Canonical HTML deliverable name is 'MANUSCRIPT_AUDIT_REPORT.html' "
+            f"(wrote '{os.path.basename(out_html)}')."
+        )
+    try:
+        dir_files = sorted(os.listdir(out_dir))
+        aud_low = {fn.lower() for fn in dir_files if "_audited." in fn.lower()}
+        src_dir = out_dir
+        if not any(fn.lower().endswith((".docx", ".pdf")) and "_audited" not in fn.lower() and "_annotated" not in fn.lower() for fn in dir_files):
+            sib_orig = os.path.join(os.path.dirname(out_dir), "Original")
+            if os.path.isdir(sib_orig):
+                src_dir = sib_orig
+        missing_aud = []
+        for fn in sorted(os.listdir(src_dir)):
+            low = fn.lower()
+            if fn.startswith("~$") or "_audited" in low or "_annotated" in low:
+                continue
+            stem, ext = os.path.splitext(fn)
+            if ext.lower() == ".docx":
+                exp = f"{stem}_AUDITED.docx"
+                if exp.lower() not in aud_low:
+                    missing_aud.append(exp)
+            elif ext.lower() == ".pdf" and not any(k in low for k in ("reporting_summary", "checklist", "wrapped_figures", "guideline", "certificate")):
+                if f"{stem}.docx".lower() not in {x.lower() for x in os.listdir(src_dir)}:
+                    exp = f"{stem}_AUDITED.pdf"
+                    if exp.lower() not in aud_low:
+                        missing_aud.append(exp)
+        if missing_aud:
+            print(
+                f"  [NEXT STEPS REMINDER — REMAINING DELIVERABLES TO BUILD]: {len(missing_aud)} expected counterpart deliverable(s) are not yet on disk: "
+                f"{', '.join(missing_aud[:8])}{'...' if len(missing_aud) > 8 else ''}.\n"
+                f"     After building this HTML report, run `annotate_docx.py` / `annotate_pdf.py` to generate all required `*_AUDITED.docx` / `*_AUDITED.pdf` files, then run `verify_deliverables.py --dir .`."
+            )
+        else:
+            print("  [NEXT STEP]: Run `python3 scripts/verify_deliverables.py --dir .` to confirm all deliverables pass final verification.")
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

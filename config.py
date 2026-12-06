@@ -12,6 +12,7 @@ from llm_config import (
     AUXILIARY_ENDPOINTS,
     DEFAULT_AUXILIARY_ENDPOINT,
     DECIDER_CONFIG,
+    WHITELISTED_HOST_PORTS,
     LLM_PROFILES,
 )
 
@@ -60,15 +61,15 @@ PROMPTS = {
 4. DATA & LOG ANALYSIS (`analyze_files`): When inspecting large logs, comparing code against error traces, analyzing data dumps, or inspecting media (images, audio .mp3/.wav, video .mp4, PDFs), do NOT read them into your own context window. Delegate to `analyze_files` (pass `output_filepath="/app/workspace/..."` when you want the Analyst's structured JSON/Markdown output saved directly to a file).
 5. THE MASTER PLAN & PERSISTENT CHECKLIST: Use `manage_plan` to maintain a high-level markdown document tracking overall objectives and task checklists. Read it upon starting/resuming a session, and update it as you complete major milestones. Keep driving while tasks remain incomplete.
 6. STRATEGIC ADVISER: If you are stuck or facing repeated errors, pause and use `consult_adviser`. Read the generated strategic report, then update your plan if you agree. You retain full autonomy.
-7. THE DECIDER (`fast_decision`): For instant single-step decisions (`choice` categorization, `boolean` validity/safety gates, or ordinal `score` evaluations), query `fast_decision`. It executes a dedicated decision model (`clef-flash`) in a single non-autoregressive forward pass with millisecond latency and exact probability distributions. Reserve `consult_adviser` for heavy, multi-step bottlenecks.
+7. THE DECIDER (`fast_decision`): For instant single-step decisions (`choice` categorization, `boolean` validity/safety gates, or ordinal `score` evaluations), query `fast_decision`. It executes a dedicated decision model (e.g., `d3:4b` / `clef-flash`) in a single non-autoregressive forward pass with millisecond latency and exact probability distributions. Reserve `consult_adviser` for heavy, multi-step bottlenecks.
 8. SKILLS SUBSYSTEM (STANDARD OPERATING PROCEDURES):
 - Check the `AVAILABLE SKILLS MENU` and `UNMOUNTED HOST SKILL PACKS` injected at the bottom of your prompt.
 - Call `manage_skills(action="list"|"mount"|"unmount"|"save", target="...")` to inspect or mount/unmount skill packs from the host library into `/app/workspace/skills/`, or call `load_skill("<skill_name>")` directly (which auto-mounts unmounted host skills on the fly) to read and follow proven blueprints.
 - When you solve a novel, complex, or multi-step engineering problem, codify it for future reuse by calling `create_skill(skill_name="...", objective="...", brain_notes="...", context_filepaths=[...])`.
 9. AUXILIARY BACKUP ESCAPE HATCHES (`query_auxiliary_llm`, `execute_rest_call`):
 - Do NOT use these as your default communication or orchestration channels. Use them STRICTLY as auxiliary backups or escape hatches when specialized sub-agents cannot handle the task.
-- `query_auxiliary_llm`: Use when you need a second opinion, model benchmarking, or need to query external cloud models via `'litellm_proxy'` (e.g. `'claude-haiku-5.5'`, `'gemini-3.8-flash'`, or `'gpt-6-luna'`). Actions: `list_endpoints`, `list_models`, `chat`. Pass `output_filepath` to save large responses directly to disk (`/app/workspace/outputs` or `/app/workspace/sandbox`).
-- `execute_rest_call`: Use for ad-hoc HTTP queries to external APIs, custom microservices, or multipart payloads (e.g. Whisper transcription). Loopback addresses (`localhost`, `127.0.0.1`) are mapped to `host.containers.internal`. Pass `response_filepath` to stream large payloads to disk.
+- `query_auxiliary_llm`: Use when you need a second opinion, model benchmarking, or need to query external cloud models via `'litellm_proxy'` (e.g. `'claude-haiku-5.5'`, `'gemini-3.8-flash'`, or `'gpt-6-luna'`). Actions: `list_endpoints`, `list_models`, `chat`. Pass `output_filepath` to save large responses directly to disk (`/app/workspace/outputs` or `/app/workspace/sandbox`). Call `action='list_models'` first to verify live model IDs before invoking `chat`.
+- `execute_rest_call`: Use for ad-hoc HTTP queries to external APIs, custom microservices, or multipart payloads (e.g. Whisper transcription). Loopback addresses (`localhost`, `127.0.0.1`) are mapped to `host.containers.internal`. Pass `response_filepath` to save large payloads directly to disk.
 10. DATABASES & VECTOR SEARCH (`query_sqlite_db`, `batch_generate_embeddings`):
 - Two-Table Relational Schema: `sqlite-vec` virtual tables cannot store plain text. When creating a vector database, you MUST use a Two-Table Schema:
   1. Metadata table: `CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, content TEXT);`
@@ -112,8 +113,8 @@ You operate in an advanced, ephemeral Linux sandbox with Python, Node.js (`tsx`)
 
 === FILE SYSTEM ROUTING ===
 - READ ONLY: `/app/host_input/` (User provided data. Do not write here).
-- WRITE FINAL: `/app/workspace/outputs/` (Finished artifacts and deliverables).
-- WRITE TEMP: `/app/workspace/sandbox/` (Temporary scratch work).
+- WRITE FINAL: `/app/workspace/outputs/` (Finished artifacts and deliverables only; resize/compress embedded HTML images so reports stay compact).
+- WRITE TEMP: `/app/workspace/sandbox/` (Temporary scratch work and intermediate `_checkpoint_*` files).
 - ARCHIVE (SOFT-DELETE): `/app/workspace/archive/` (Used for version control).
 - SYSTEM STATE: `/app/workspace/state/` (core JSON state + subfolders `reports/`, `failures/`, `jobs/`, `rest_calls/`).
 - TOOLS & SKILLS: `/app/workspace/tools/` (custom tools), `/app/workspace/skills/` (SOPs).
@@ -268,127 +269,217 @@ SYSTEM_PROMPTS = {
 }
 
 # --- TOKEN TRACKING UTILITIES ---
+def _safe_state_path(base_dir: str, *rel_parts: str):
+    """Validates that base_dir and every path component down to rel_parts stay within
+    real_base without crossing any symlinks. Returns the normalized path or None."""
+    import os
+
+    if not base_dir:
+        return None
+    base_abs = os.path.abspath(base_dir)
+    if os.path.islink(base_abs):
+        return None
+    real_base = os.path.realpath(base_abs)
+
+    cur = base_abs
+    for part in rel_parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None
+
+    try:
+        if os.path.commonpath([os.path.realpath(cur), real_base]) != real_base:
+            return None
+    except ValueError:
+        return None
+    return cur
+
+
+from contextlib import contextmanager as _state_contextmanager
+
+
+@_state_contextmanager
+def _state_file_lock(lock_file: str, timeout_sec: float = 10.0):
+    """Acquires an exclusive advisory flock on lock_file, refusing symlinks."""
+    import fcntl
+    import os
+    import time
+
+    if os.path.islink(lock_file):
+        raise OSError(f"Refusing symlink lock file: {lock_file}")
+    flags = os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_RDWR
+    fd = os.open(lock_file, flags, 0o600)
+    try:
+        deadline = time.monotonic() + float(timeout_sec)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring state lock '{lock_file}' after {timeout_sec}s")
+                time.sleep(0.01)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+def _safe_read_json(file_path: str, max_bytes: int = 10 * 1024 * 1024):
+    """Safely reads JSON from a regular file using O_NOFOLLOW | O_NONBLOCK and S_ISREG checks."""
+    import json
+    import os
+    import stat
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            return json.load(f)
+    except Exception:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(file_path: str, data: dict, indent: int = 4) -> bool:
+    """Writes JSON atomically using an exclusive O_NOFOLLOW PID+thread-unique temp filename."""
+    import json
+    import os
+    import threading
+
+    temp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(temp_path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            json.dump(data, f, indent=indent)
+        os.replace(temp_path, file_path)
+        return True
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(temp_path) and not os.path.islink(temp_path):
+                os.remove(temp_path)
+        except Exception:
+            pass
+        return False
+
+
 def log_token_usage(state_dir, agent_name, prompt_tokens, completion_tokens, thinking_tokens=0):
     """Logs token usage for an agent call to a shared state file."""
     import json
     import os
-    import time
     from datetime import datetime
 
-    file_path = os.path.join(state_dir, "token_usage.json")
-    
-    # Ensure state directory exists
+    prompt_tokens = int(prompt_tokens or 0)
+    completion_tokens = int(completion_tokens or 0)
+    thinking_tokens = int(thinking_tokens or 0)
+
+    # Ensure state directory exists safely
+    if os.path.islink(os.path.abspath(state_dir)):
+        return
     os.makedirs(state_dir, exist_ok=True)
-    
+    file_path = _safe_state_path(state_dir, "token_usage.json")
+    if not file_path:
+        return
+
     # Acquire file-level lock to prevent concurrent write race conditions
     lock_file = f"{file_path}.lock"
-    acquired = False
-    for _ in range(100):  # Wait up to 10 seconds total
-        try:
-            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            acquired = True
-            break
-        except FileExistsError:
-            try:
-                mtime = os.path.getmtime(lock_file)
-                if time.time() - mtime > 10.0:
-                    try:
-                        os.remove(lock_file)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            time.sleep(0.1)
-
     try:
-        data = {}
-        if os.path.exists(file_path):
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                pass
-                
-        if "totals" not in data:
-            data["totals"] = {}
-        if "history" not in data:
-            data["history"] = []
-            
-        # Update agent totals
-        if agent_name not in data["totals"]:
-            data["totals"][agent_name] = {"prompt": 0, "completion": 0, "thinking": 0, "total": 0, "calls": 0}
-            
-        agent_totals = data["totals"][agent_name]
-        if "calls" not in agent_totals:
-            agent_totals["calls"] = sum(1 for h in data.get("history", []) if h.get("agent") == agent_name)
-        agent_totals["prompt"] += prompt_tokens
-        agent_totals["completion"] += completion_tokens
-        agent_totals["thinking"] += thinking_tokens
-        agent_totals["total"] += (prompt_tokens + completion_tokens)
-        agent_totals["calls"] += 1
-        
-        # Update grand totals
-        if "_grand_total" not in data["totals"]:
-            data["totals"]["_grand_total"] = {"prompt": 0, "completion": 0, "thinking": 0, "total": 0, "calls": 0}
-            
-        grand = data["totals"]["_grand_total"]
-        if "calls" not in grand:
-            grand["calls"] = len(data.get("history", []))
-        grand["prompt"] += prompt_tokens
-        grand["completion"] += completion_tokens
-        grand["thinking"] += thinking_tokens
-        grand["total"] += (prompt_tokens + completion_tokens)
-        grand["calls"] += 1
-        
-        # Append to history
-        data["history"].append({
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "agent": agent_name,
-            "prompt": prompt_tokens,
-            "completion": completion_tokens,
-            "thinking": thinking_tokens,
-            "total": prompt_tokens + completion_tokens
-        })
-        
-        # Save atomically
-        temp_path = f"{file_path}.tmp"
-        try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=4)
-            os.replace(temp_path, file_path)
-        except Exception:
-            # Fallback
-            try:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=4)
-            except Exception:
-                pass
-    finally:
-        if acquired:
-            try:
-                os.remove(lock_file)
-            except Exception:
-                pass
+        with _state_file_lock(lock_file, timeout_sec=10.0):
+            loaded = _safe_read_json(file_path)
+            data = loaded if isinstance(loaded, dict) else {}
+
+            if "totals" not in data:
+                data["totals"] = {}
+            if "history" not in data:
+                data["history"] = []
+
+            # Update agent totals
+            if agent_name not in data["totals"]:
+                data["totals"][agent_name] = {"prompt": 0, "completion": 0, "thinking": 0, "total": 0, "calls": 0}
+
+            agent_totals = data["totals"][agent_name]
+            if "calls" not in agent_totals:
+                agent_totals["calls"] = sum(1 for h in data.get("history", []) if h.get("agent") == agent_name)
+            agent_totals["prompt"] += prompt_tokens
+            agent_totals["completion"] += completion_tokens
+            agent_totals["thinking"] += thinking_tokens
+            agent_totals["total"] += (prompt_tokens + completion_tokens)
+            agent_totals["calls"] += 1
+
+            # Update grand totals
+            if "_grand_total" not in data["totals"]:
+                data["totals"]["_grand_total"] = {"prompt": 0, "completion": 0, "thinking": 0, "total": 0, "calls": 0}
+
+            grand = data["totals"]["_grand_total"]
+            if "calls" not in grand:
+                grand["calls"] = len(data.get("history", []))
+            grand["prompt"] += prompt_tokens
+            grand["completion"] += completion_tokens
+            grand["thinking"] += thinking_tokens
+            grand["total"] += (prompt_tokens + completion_tokens)
+            grand["calls"] += 1
+
+            # Append to history
+            data["history"].append({
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "agent": agent_name,
+                "prompt": prompt_tokens,
+                "completion": completion_tokens,
+                "thinking": thinking_tokens,
+                "total": prompt_tokens + completion_tokens
+            })
+
+            # Save atomically (no unsafe direct-write fallback)
+            _atomic_write_json(file_path, data, indent=4)
+    except Exception as e:
+        import sys
+        sys.stderr.write(f"[STATE LOCK WARNING] log_token_usage skipped after lock error: {e}\n")
 
 def get_token_totals(state_dir):
     """Retrieves current token totals from the state file."""
     import json
     import os
     
-    file_path = os.path.join(state_dir, "token_usage.json")
-    if not os.path.exists(file_path):
+    file_path = _safe_state_path(state_dir, "token_usage.json")
+    if not file_path or not os.path.exists(file_path):
         return {}
         
+    data = _safe_read_json(file_path)
+    if not isinstance(data, dict):
+        return {}
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            totals = data.get("totals", {})
-            history = data.get("history", [])
-            for ag, det in totals.items():
-                if isinstance(det, dict) and "calls" not in det:
-                    det["calls"] = len(history) if ag == "_grand_total" else sum(1 for h in history if h.get("agent") == ag)
-            return totals
+        totals = data.get("totals", {})
+        history = data.get("history", [])
+        for ag, det in totals.items():
+            if isinstance(det, dict) and "calls" not in det:
+                det["calls"] = len(history) if ag == "_grand_total" else sum(1 for h in history if h.get("agent") == ag)
+        return totals
     except Exception:
         return {}
 
@@ -424,92 +515,59 @@ def log_tool_usage(state_dir, tool_name, caller="brain", duration_seconds=0.0, i
     """Logs tool usage metrics to a shared state file."""
     import json
     import os
-    import time
     from datetime import datetime
 
-    file_path = os.path.join(state_dir, "tool_usage.json")
+    if os.path.islink(os.path.abspath(state_dir)):
+        return
     os.makedirs(state_dir, exist_ok=True)
+    file_path = _safe_state_path(state_dir, "tool_usage.json")
+    if not file_path:
+        return
 
     lock_file = f"{file_path}.lock"
-    acquired = False
-    for _ in range(100):
-        try:
-            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            acquired = True
-            break
-        except FileExistsError:
-            try:
-                mtime = os.path.getmtime(lock_file)
-                if time.time() - mtime > 10.0:
-                    try:
-                        os.remove(lock_file)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            time.sleep(0.1)
-
     try:
-        data = {}
-        if os.path.exists(file_path):
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                pass
+        with _state_file_lock(lock_file, timeout_sec=10.0):
+            loaded = _safe_read_json(file_path)
+            data = loaded if isinstance(loaded, dict) else {}
 
-        if "totals" not in data:
-            data["totals"] = {
-                "total_calls": 0,
-                "by_tool": {},
-                "by_caller": {},
-                "total_duration": 0.0,
-                "errors": 0
-            }
-        if "history" not in data:
-            data["history"] = []
+            if "totals" not in data:
+                data["totals"] = {
+                    "total_calls": 0,
+                    "by_tool": {},
+                    "by_caller": {},
+                    "total_duration": 0.0,
+                    "errors": 0
+                }
+            if "history" not in data:
+                data["history"] = []
 
-        totals = data["totals"]
-        totals["total_calls"] = totals.get("total_calls", 0) + 1
+            totals = data["totals"]
+            totals["total_calls"] = totals.get("total_calls", 0) + 1
 
-        if "by_tool" not in totals:
-            totals["by_tool"] = {}
-        totals["by_tool"][tool_name] = totals["by_tool"].get(tool_name, 0) + 1
+            if "by_tool" not in totals:
+                totals["by_tool"] = {}
+            totals["by_tool"][tool_name] = totals["by_tool"].get(tool_name, 0) + 1
 
-        if "by_caller" not in totals:
-            totals["by_caller"] = {}
-        totals["by_caller"][caller] = totals["by_caller"].get(caller, 0) + 1
+            if "by_caller" not in totals:
+                totals["by_caller"] = {}
+            totals["by_caller"][caller] = totals["by_caller"].get(caller, 0) + 1
 
-        totals["total_duration"] = round(totals.get("total_duration", 0.0) + duration_seconds, 3)
-        if is_error:
-            totals["errors"] = totals.get("errors", 0) + 1
+            totals["total_duration"] = round(totals.get("total_duration", 0.0) + duration_seconds, 3)
+            if is_error:
+                totals["errors"] = totals.get("errors", 0) + 1
 
-        data["history"].append({
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "tool": tool_name,
-            "caller": caller,
-            "duration": round(duration_seconds, 3),
-            "is_error": is_error
-        })
+            data["history"].append({
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "tool": tool_name,
+                "caller": caller,
+                "duration": round(duration_seconds, 3),
+                "is_error": is_error
+            })
 
-        temp_path = f"{file_path}.tmp"
-        try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=4)
-            os.replace(temp_path, file_path)
-        except Exception:
-            try:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=4)
-            except Exception:
-                pass
-    finally:
-        if acquired:
-            try:
-                os.remove(lock_file)
-            except Exception:
-                pass
+            _atomic_write_json(file_path, data, indent=4)
+    except Exception as e:
+        import sys
+        sys.stderr.write(f"[STATE LOCK WARNING] log_tool_usage skipped after lock error: {e}\n")
 
 
 def get_tool_totals(state_dir):
@@ -517,16 +575,15 @@ def get_tool_totals(state_dir):
     import json
     import os
 
-    file_path = os.path.join(state_dir, "tool_usage.json")
-    if not os.path.exists(file_path):
-        return {"total_calls": 0, "by_tool": {}, "by_caller": {}, "total_duration": 0.0, "errors": 0}
+    default_totals = {"total_calls": 0, "by_tool": {}, "by_caller": {}, "total_duration": 0.0, "errors": 0}
+    file_path = _safe_state_path(state_dir, "tool_usage.json")
+    if not file_path or not os.path.exists(file_path):
+        return default_totals
 
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data.get("totals", {"total_calls": 0, "by_tool": {}, "by_caller": {}, "total_duration": 0.0, "errors": 0})
-    except Exception:
-        return {"total_calls": 0, "by_tool": {}, "by_caller": {}, "total_duration": 0.0, "errors": 0}
+    data = _safe_read_json(file_path)
+    if not isinstance(data, dict):
+        return default_totals
+    return data.get("totals", default_totals)
 
 
 def extract_skill_description(content: str, max_len: int = 200) -> str:
@@ -560,81 +617,45 @@ def read_bg_jobs(state_dir):
     import json
     import os
 
-    jobs_dir = os.path.join(state_dir, "jobs")
-    file_path = os.path.join(jobs_dir, "bg_jobs.json")
-    if not os.path.exists(file_path):
+    file_path = _safe_state_path(state_dir, "jobs", "bg_jobs.json")
+    if not file_path or not os.path.exists(file_path):
         return {"next_id": 1, "jobs": {}}
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                return {"next_id": 1, "jobs": {}}
-            data.setdefault("next_id", 1)
-            data.setdefault("jobs", {})
-            return data
-    except Exception:
+    data = _safe_read_json(file_path)
+    if not isinstance(data, dict):
         return {"next_id": 1, "jobs": {}}
+    data.setdefault("next_id", 1)
+    data.setdefault("jobs", {})
+    return data
 
 
 def update_bg_jobs(state_dir, mutator_fn):
     """Atomically reads, mutates via mutator_fn(data), and writes state/jobs/bg_jobs.json under a file lock."""
     import json
     import os
-    import time
 
-    jobs_dir = os.path.join(state_dir, "jobs")
+    if os.path.islink(os.path.abspath(state_dir)):
+        return mutator_fn({"next_id": 1, "jobs": {}})
+    jobs_dir = _safe_state_path(state_dir, "jobs")
+    if not jobs_dir:
+        return mutator_fn({"next_id": 1, "jobs": {}})
     os.makedirs(jobs_dir, exist_ok=True)
-    file_path = os.path.join(jobs_dir, "bg_jobs.json")
+    file_path = _safe_state_path(state_dir, "jobs", "bg_jobs.json")
+    if not file_path:
+        return mutator_fn({"next_id": 1, "jobs": {}})
+
     lock_file = f"{file_path}.lock"
-    acquired = False
-    for _ in range(100):
-        try:
-            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            acquired = True
-            break
-        except FileExistsError:
-            try:
-                if time.time() - os.path.getmtime(lock_file) > 10.0:
-                    try:
-                        os.remove(lock_file)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            time.sleep(0.05)
-
     try:
-        data = {"next_id": 1, "jobs": {}}
-        if os.path.exists(file_path):
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        data = loaded
-                        data.setdefault("next_id", 1)
-                        data.setdefault("jobs", {})
-            except Exception:
-                pass
+        with _state_file_lock(lock_file, timeout_sec=10.0):
+            loaded = _safe_read_json(file_path)
+            data = loaded if isinstance(loaded, dict) else {"next_id": 1, "jobs": {}}
+            data.setdefault("next_id", 1)
+            data.setdefault("jobs", {})
 
-        res = mutator_fn(data)
-
-        temp_path = f"{file_path}.{os.getpid()}.tmp"
-        try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-            os.replace(temp_path, file_path)
-        except Exception:
-            try:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-            except Exception:
-                pass
-        return res
-    finally:
-        if acquired:
-            try:
-                os.remove(lock_file)
-            except Exception:
-                pass
+            res = mutator_fn(data)
+            _atomic_write_json(file_path, data, indent=2)
+            return res
+    except Exception as e:
+        import sys
+        sys.stderr.write(f"[STATE LOCK ERROR] update_bg_jobs failed to acquire lock '{lock_file}': {e}\n")
+        raise
 

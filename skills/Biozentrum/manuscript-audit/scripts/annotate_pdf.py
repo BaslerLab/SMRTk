@@ -459,10 +459,10 @@ def validate_and_normalize_pdf_anns(annotations, num_pages, page_mediaboxes, uni
                 max_x, max_y = w_pt, h_pt
             else:
                 max_x, max_y = 1.0, 1.0
-            if bx0 > max_x * 1.05 or by0 > max_y * 1.05:
+            if bx0 < 0 or by0 < 0 or bx1 > max_x * 1.03 or by1 > max_y * 1.03:
                 print(
-                    f"  [WARN] Item #{idx} (page {pnum}): {label} {[bx0, by0, bx1, by1]} exceeds page bounds "
-                    f"({max_x:.0f}x{max_y:.0f} in --units {units}); clamping to page edge."
+                    f"  [WARN] Item #{idx} (page {pnum}, panel={ann.get('panel')!r}): {label} {[bx0, by0, bx1, by1]} exceeds page bounds "
+                    f"({max_x:.0f}x{max_y:.0f} in --units {units}) — check if 'page' is off by 1 or wrong --ref-dpi!; clamping to page edge."
                 )
             return [bx0, by0, bx1, by1]
 

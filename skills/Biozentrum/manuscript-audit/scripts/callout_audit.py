@@ -76,7 +76,7 @@ def parse_panel_letters(legend_text, return_anomalies=False):
 
     upper_raw = []
     for m in re.finditer(
-        r'(?:\(([A-Z](?:\s*[,;\u2013\u2014-]\s*[A-Z])*)\)|(?:^|(?<=[.?!:;)\n]\s)|(?<=\n))([A-N])[.):]?(?!\.\s*[a-z]{3,})(?=\s+[A-Z0-9]))',
+        r'(?:\(([A-Z](?:\s*[,;\u2013\u2014-]\s*[A-Z])*)\)|(?:^|(?<=[.?!:;)\n]\s)|(?<=[.?!:;)\n]\s\s)|(?<=[.?!:;)\n]\s{3})|(?<=\n))([A-N])[.):]?(?!\.\s*[a-z]{3,})(?=\s+[A-Z0-9]))',
         legend_text,
         re.M,
     ):
@@ -460,7 +460,16 @@ def main():
                         continue
                     if re.match(r'^(?:Supplementary\s+|Supplemental\s+|Supp\.?\s+|Expanded\s+View\s+|Extended\s+Data\s+)?(?:Figure|Fig\.?|Video|Movie|Table)\s+(?:EV|ED|S)?\d+\s*[.:–—-]', next_no_img, re.I):
                         break
-                    if re.match(r'^\s*(?:references|bibliography|acknowledg(?:e)?ments?|materials?\s+and\s+methods|supplementary\s+(?:figures?|tables?|materials?|information)|expanded\s+view)\s*:?\s*$', next_no_img, re.I):
+                    if re.match(
+                        r'^\s*(?:references|bibliography|acknowledg(?:e)?ments?|materials?\s+and\s+methods|'
+                        r'supplementary\s+(?:figures?|tables?|materials?|information)|expanded\s+view|'
+                        r'other\s+(?:supplementary|supporting)\s+(?:materials?|information|files?|data|tables?)|'
+                        r'funding|author\s+contributions?|competing\s+(?:financial\s+)?interests?|conflicts?\s+of\s+interest|'
+                        r'declarations?|data\s+(?:and\s+code\s+)?availability|code\s+availability|supporting\s+information|'
+                        r'tables?|figure\s+legends?)\s*:?\s*$',
+                        next_no_img,
+                        re.I,
+                    ):
                         break
                     if re.match(r'^(?:\([A-Za-z]|[A-Ha-h][.):]?\s+[A-Z])', next_no_img) or in_legends_section:
                         # Join multi-paragraph figure legends with '\n' so line-initial panel labels ('A Schematic...') are preserved even if the title lacks a period
@@ -496,9 +505,10 @@ def main():
     video_callouts = []
     overlapping_callouts = []
 
+    _NOT_CITE_WORD = r'(?!\b(?:Fig|Figs|Figure|Figures|Table|Tables|Movie|Movies|Video|Videos|Supp|Supplemental|Supplementary|Extended|Expanded|Appendix|Box|Scheme|Chart|Panel|Panels)\b)(?!\s*\.)'
     fig_pat = re.compile(
         r'\b(?:(Supplementary|Supplemental|Supp\.?|Expanded\s+View|Extended\s+Data)\s+)?(?:Figures?|Figs?\.?)\s+'
-        r'((?:EV|ED|S)?\d+(?:\s*(?:[A-J]{2,6}|[A-Ja-j])(?![a-z]))?(?:\s*(?:[,;\u2013\u2014-]|\band\b|\bor\b)\s*(?!\d+\s*-\s*way\b)(?:(?:EV|ED|S)?\d+(?:\s*(?:[A-J]{2,6}|[A-Ja-j])(?![a-z]))?|(?:[A-J]{2,6}|[A-Ja-j])(?![a-z])|\b(?:left|right|top|bottom|inset)\b))*)',
+        rf'((?:EV|ED|S)?\d+(?:\s*{_NOT_CITE_WORD}(?:[A-J]{{2,6}}|[A-Ja-j])(?![a-z]))?(?:\s*(?:[,;\u2013\u2014-]|\band\b|\bor\b)\s*(?!\d+\s*-\s*way\b)(?:(?:EV|ED|S)?\d+(?:\s*{_NOT_CITE_WORD}(?:[A-J]{{2,6}}|[A-Ja-j])(?![a-z]))?|{_NOT_CITE_WORD}(?:[A-J]{{2,6}}|[A-Ja-j])(?![a-z])|\b(?:left|right|top|bottom|inset)\b))*)',
         re.I,
     )
     tbl_pat = re.compile(
@@ -604,6 +614,21 @@ def main():
     for loc, vid, raw_m in video_callouts:
         if vid not in defined_videos:
             phantoms.append(f"  !! {loc}: cites '{vid}' (in '{raw_m}'), which has no video legend!")
+    # Check for dangling Box / Outstanding Questions / Glossary callouts
+    full_doc_text_low = '\n'.join(lines).lower()
+    box_callout_pat = re.compile(r'\b(?:see\s+(?:also\s+)?|\bin\s+)(Box\s+\d+|(?:the\s+)?Outstanding\s+Questions(?:\s+box)?|(?:the\s+)?Glossary)\b', re.I)
+    for i_ln, raw in enumerate(lines[:body_line_count]):
+        ptag, clean = strip_ptag(raw)
+        loc = ptag or f"L{i_ln+1}"
+        for m_bx in box_callout_pat.finditer(clean):
+            target_bx = re.sub(r'^the\s+', '', m_bx.group(1).strip(), flags=re.I)
+            target_core = re.sub(r'\s+box$', '', target_bx, flags=re.I).strip()
+            has_heading = any(
+                re.match(rf'^\s*(?:\[[^\]]+\]\s*)*{re.escape(target_core)}\b', ln, re.I)
+                for ln in lines
+            )
+            if not has_heading and full_doc_text_low.count(target_core.lower()) <= 1:
+                phantoms.append(f"  !! {loc}: cites '{m_bx.group(0)}', but no '{target_core}' section or box exists in the manuscript!")
     if phantoms:
         dedup_ph = OrderedDict()
         for ph in phantoms:
@@ -732,7 +757,14 @@ def main():
             if admin_head_pat.search(head) or head.lower() in ignore_set:
                 continue
             head_words = [w.lower() for w in re.findall(r'[A-Za-z]{5,}', head) if w.lower() not in generic_mm_words]
-            all_head_missing = bool(head_words) and all(w not in non_mm_text for w in head_words)
+            def _word_or_stem_in_text(w_tok, txt_pool):
+                if w_tok in txt_pool:
+                    return True
+                stem = re.sub(r'(?:ing|ed|es|s)$', '', w_tok)
+                if len(stem) >= 4 and stem in txt_pool:
+                    return True
+                return False
+            all_head_missing = bool(head_words) and all(not _word_or_stem_in_text(w, non_mm_text) for w in head_words)
             special_reagents = [
                 w.lower() for w in re.findall(r'\b(?:phalloidin|immunofluorescence|immunoblot|western\s+blot|elisa|tunel|annexin|propidium)\b', head + ' ' + body, re.I)
                 if w.lower() not in ignore_set
@@ -805,19 +837,24 @@ def main():
         print("  " + "-" * 90)
         missing_scale_figs = []
         partial_scale_figs = []
+        missing_channel_color_figs = []
         missing_n_figs = []
         missing_err_figs = []
+        non_schem_fig_count = 0
         for fid, info in defined_figs.items():
             txt = info['text']
-            # Exclude non-scale-bar spatial measurements like "10 µm radius", "0.22 µm filter", "100 µm diameter", "µm^2", "µm/s"
+            # Exclude non-scale-bar spatial measurements like "10 µm radius", "0.22 µm filter", "100 µm diameter", "µm^2", "µm/s", and optical wavelengths ("600 nm", "488 nm")
             txt_for_scale = re.sub(
-                r'\b\d+(?:\.\d+)?\s*(?:\u00b5m|\u03bcm|um|nm|mm)\s*(?:radius|diameter|filter|pore|sieve|bead|thick|section|cuvette|capillary|channel\s+width|channel\s+height|2|3|\u00b2|\u00b3|/s|/min|/h)\b',
+                r'\b\d+(?:\.\d+)?\s*(?:\u00b5m|\u03bcm|um|nm|mm)\s*(?:radius|diameter|filter|pore|sieve|bead|thick|section|cuvette|capillary|channel\s+width|channel\s+height|wavelength|excitation|emission|absorbance|2|3|\u00b2|\u00b3|/s|/min|/h)\b'
+                r'|\b(?:OD|A|at|wavelength|excitation|emission)\s*(?:of\s*|at\s*)?\d{3}\s*nm\b'
+                r'|\b(?:3\d\d|4\d\d|5\d\d|6\d\d|7\d\d)\s*nm\b',
                 ' ',
                 txt,
                 flags=re.I,
             )
             sb_mentions = re.findall(r'\bscale\s+bars?\b|\bbar\s*[=:]\s*\d+(?:\.\d+)?\s*(?:\u00b5m|\u03bcm|um|nm|mm)\b', txt_for_scale, re.I)
-            dim_mentions = re.findall(r'\b\d+(?:\.\d+)?\s*(?:\u00b5m|\u03bcm|um|nm|mm)\b', txt_for_scale, re.I)
+            # Case-sensitive unit match so "1 mM" (millimolar) never matches "mm" (millimeter)
+            dim_mentions = re.findall(r'\b\d+(?:\.\d+)?\s*(?:\u00b5m|\u03bcm|um|nm|mm)\b', txt_for_scale)
             has_scale = bool(sb_mentions or dim_mentions)
             has_all_panels_phrase = bool(re.search(r'\b(?:scale\s+bars?\s+(?:in\s+all|for\s+all|represent)|all\s+scale\s+bars?|each\s+panel|unless\s+otherwise)\b', txt, re.I))
 
@@ -832,157 +869,227 @@ def main():
             has_err = bool(re.search(r'\b(?:mean|median|s\.?d\.?|s\.?e\.?m\.?|iqr|error\s+bars?|standard\s+deviation|standard\s+error|confidence\s+interval|box\s*plot)\b', txt, re.I))
             has_stat = bool(re.search(r'(?:\bp\s*[<=>]\s*0?\.\d+|\b(?:anova|t-test|student|mann-whitney|wilcoxon|kruskal|tukey|bonferroni|sidak|\u0161id\u00e1k|dunn|fdr|benjamini|two-tailed|one-tailed|not\s+significant)\b|\*\s*=)', txt, re.I))
 
+            # Detect pure schematic / conceptual / workflow / review overview figures
+            has_quant_cue = has_n or has_err or has_stat or has_img_cue or bool(
+                re.search(r'\b(?:quantif|plot|graph|histogram|bar\s+chart|violin|scatter|curve|trace|blot|gel|assay|kinetics|concentration|fold\s+change|percentage)\b', txt, re.I)
+            )
+            is_schematic_only = (not has_quant_cue) and bool(
+                re.search(r'\b(?:schematic|diagram|overview|workflow|cartoon|illustration|conceptual|model\s+of|summary\s+of|pathway|mechanism|architecture|topology|timeline)\b', txt, re.I)
+            )
+
             n_panels = len(info['panels'])
+            sub_series_hits = re.findall(r'\b(?:example\s+\d+|top\s+panel|bottom\s+panel|upper\s+panel|lower\s+panel|left\s+panel|right\s+panel|middle\s+panel|\(top\)|\(bottom\)|\(left\)|\(right\)|\(middle\)|\(upper\)|\(lower\)|\bleft\s*:|\bmiddle\s*:|\bright\s*:)\b', txt, re.I)
+            effective_panels = max(n_panels, len(set(s.lower() for s in sub_series_hits)))
+            if n_panels == 0 and effective_panels >= 2:
+                info.setdefault('anomalies', []).append(
+                    f"MULTI-PANEL FIGURE WITHOUT PANEL LETTERS: legend defines 0 panel letters (A, B, C...) but describes multiple sub-panels/positions ({sorted(set(s.lower() for s in sub_series_hits))})"
+                )
             n_scale_vals = max(len(sb_mentions), len(dim_mentions))
             if has_scale:
-                if n_panels >= 2 and n_scale_vals == 1 and not has_all_panels_phrase:
-                    sc_str = f"1x/{n_panels}p (CHECK!)"
-                    partial_scale_figs.append(f"{fid} ({n_panels} panels, 1 scale mention)")
+                if effective_panels >= 2 and n_scale_vals == 1 and not has_all_panels_phrase:
+                    sc_str = f"1x/{effective_panels}p (CHECK!)"
+                    partial_scale_figs.append(f"{fid} ({effective_panels} panels/sub-series, 1 scale mention)")
                 else:
                     sc_str = f"YES ({n_scale_vals}x)"
             else:
                 sc_str = "MISSING?" if has_img_cue else "n/a"
 
-            n_str = "YES" if has_n else "MISSING"
-            err_str = "YES" if has_err else "MISSING"
+            # Check whether multi-channel / merged fluorescence legends state channel color mapping
+            has_multi_chan_cue = bool(re.search(r'\b(?:merged?|overlay|composite|multi-?channel)\b', txt, re.I))
+            has_color_word = bool(re.search(r'\b(?:green|red|magenta|cyan|blue|yellow|gray|grey|white|orange|purple|violet|false-?color|lut)\b', txt, re.I))
+            if has_img_cue and has_multi_chan_cue and not has_color_word:
+                missing_channel_color_figs.append(f"{fid} ({info['ptag']})")
+
+            if is_schematic_only:
+                n_str = "n/a (schem)"
+                err_str = "n/a (schem)"
+            else:
+                non_schem_fig_count += 1
+                n_str = "YES" if has_n else "MISSING"
+                err_str = "YES" if has_err else "MISSING"
+                if not has_n:
+                    missing_n_figs.append(fid)
+                if not has_err:
+                    missing_err_figs.append(fid)
             st_str = "YES" if has_stat else "-"
             print(f"  {fid:<12} | {info['ptag']:<8} | {sc_str:<18} | {n_str:<14} | {err_str:<14} | {st_str:<12}")
             if sc_str == "MISSING?":
                 missing_scale_figs.append(fid)
-            if not has_n:
-                missing_n_figs.append(fid)
-            if not has_err:
-                missing_err_figs.append(fid)
             for anom in info.get('anomalies', []):
                 print(f"    !! {fid} ({info['ptag']}) LEGEND SYNTAX ANOMALY: {anom}")
         if missing_scale_figs:
             print(f"  !! Legends with microscopy/image cues but NO scale-bar dimension stated: {missing_scale_figs}")
         if partial_scale_figs:
             print(f"  !! Multi-panel legends with only 1 scale-bar value stated (verify whether other micrograph panels in the same figure are missing scale-bar definitions!): {partial_scale_figs}")
-        if len(missing_n_figs) == len(defined_figs) and len(defined_figs) >= 3:
-            print(f"  !! SYSTEMATIC OMISSION: 0 of {len(defined_figs)} figure legends state sample size / replicate count (n)!")
-        if len(missing_err_figs) == len(defined_figs) and len(defined_figs) >= 3:
-            print(f"  !! SYSTEMATIC OMISSION: 0 of {len(defined_figs)} figure legends define central tendency or error bars (mean/median ± SD/SEM)!")
+        if missing_channel_color_figs:
+            print(f"  !! Legends mentioning merged/overlay fluorescence without stating channel-color mapping (e.g. green/magenta/cyan): {missing_channel_color_figs}")
+        if non_schem_fig_count >= 3 and len(missing_n_figs) == non_schem_fig_count:
+            print(f"  !! SYSTEMATIC OMISSION: 0 of {non_schem_fig_count} non-schematic figure legends state sample size / replicate count (n)!")
+        if non_schem_fig_count >= 3 and len(missing_err_figs) == non_schem_fig_count:
+            print(f"  !! SYSTEMATIC OMISSION: 0 of {non_schem_fig_count} non-schematic figure legends define central tendency or error bars (mean/median ± SD/SEM)!")
 
     print("\n== 8. INTER-LEGEND COPY-PASTE, TABLE-PAIRING & CALLOUT SEMANTIC CHECKS ==")
     sec8_issues = 0
-    # 8a. Inter-legend copy-paste shared >=7-word descriptive clause detector
-    boiler_pat = re.compile(
-        r'\b(?:error\s+bars?\s+represent|data\s+are\s+(?:presented|shown|expressed)|statistical\s+significance|'
-        r'independent\s+experiments?|biological\s+replicates?|one-way\s+anova|two-way\s+anova|student\s*[\'\u2019]?s?\s+t-test|'
-        r'scale\s+bars?\s*,?\s*\d+|mean\s*\u00b1\s*s\.?(?:d|e\.?m)|p\s*[<=>]\s*0\.\d+|not\s+significant|representative\s+of)\b',
-        re.I,
-    )
-    fig_list = list(defined_figs.items())
-    for i_f in range(len(fig_list)):
-        fid1, info1 = fig_list[i_f]
-        words1 = re.findall(r"[A-Za-z0-9\u0391-\u03c9'\-]+", info1['text'])
-        if len(words1) < 8:
-            continue
-        ngrams1 = {}
-        for k in range(len(words1) - 7):
-            phrase = " ".join(words1[k:k + 8])
-            if not boiler_pat.search(phrase):
-                ngrams1.setdefault(phrase.lower(), phrase)
-        for j_f in range(i_f + 1, len(fig_list)):
-            fid2, info2 = fig_list[j_f]
-            txt2_low = " ".join(re.findall(r"[A-Za-z0-9\u0391-\u03c9'\-]+", info2['text'])).lower()
-            shared_phrases = [orig for low_p, orig in ngrams1.items() if low_p in txt2_low]
-            if shared_phrases:
-                # Pick longest or first distinct shared phrase
+    try:
+        # 8a. Inter-legend copy-paste shared >=7-word descriptive clause detector
+        boiler_pat = re.compile(
+            r'\b(?:error\s+bars?\s+represent|data\s+are\s+(?:presented|shown|expressed)|statistical\s+significance|'
+            r'independent\s+experiments?|biological\s+replicates?|one-way\s+anova|two-way\s+anova|student\s*[\'\u2019]?s?\s+t-test|'
+            r'scale\s+bars?\s*,?\s*\d+|mean\s*\u00b1\s*s\.?(?:d|e\.?m)|p\s*[<=>]\s*0\.\d+|not\s+significant|representative\s+of|'
+            r'stained\s+with|labelled\s+with|labeled\s+with|counterstained|time-lapse|post-infection|hours?\s+post|'
+            r'merged\s+images?|fluorescence\s+channel|hoechst|dapi|phalloidin|cellmask|alexa\s+fluor|infected\s+with|moi\s+\d+)\b',
+            re.I,
+        )
+        fig_list = list(defined_figs.items())
+        for i_f in range(len(fig_list)):
+            fid1, info1 = fig_list[i_f]
+            words1 = re.findall(r"[A-Za-z0-9\u0391-\u03c9'\-]+", info1['text'])
+            if len(words1) < 8:
+                continue
+            ngrams1 = {}
+            for k in range(len(words1) - 7):
+                phrase = " ".join(words1[k:k + 8])
+                if not boiler_pat.search(phrase):
+                    ngrams1.setdefault(phrase.lower(), phrase)
+            for j_f in range(i_f + 1, len(fig_list)):
+                fid2, info2 = fig_list[j_f]
+                txt2_low = " ".join(re.findall(r"[A-Za-z0-9\u0391-\u03c9'\-]+", info2['text'])).lower()
+                shared_phrases = [orig for low_p, orig in ngrams1.items() if low_p in txt2_low]
+                if shared_phrases:
+                    sec8_issues += 1
+                    print(
+                        f"  !! SHARED VERBATIM CLAUSE BETWEEN {fid1} ({info1['ptag']}) AND {fid2} ({info2['ptag']}): "
+                        f"\"{shared_phrases[0]}...\" — verify whether a copy-pasted legend condition/timepoint/title was left unedited!"
+                    )
+
+        # 8b. Legend-to-Table vs Body-to-Table pairing check (sentence-level first, falling back to paragraph-level)
+        fig_body_tables = defaultdict(set)
+        sent_split_re = re.compile(r'(?<=[.!?])\s+(?=[A-Z0-9(\["\'])')
+        for i_ln, raw in enumerate(lines[:body_line_count]):
+            if i_ln in legend_line_indices:
+                continue
+            _, clean = strip_ptag(raw)
+            sents = [s.strip() for s in sent_split_re.split(clean) if s.strip()]
+            matched_in_sent = False
+            for sent in sents:
+                f_in_s = set()
+                for m in fig_pat.finditer(sent):
+                    mod = (m.group(1) or '').lower()
+                    s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
+                    for fid, _ in expand_callout_expr("Figure", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
+                        f_in_s.add(fid)
+                t_in_s = set()
+                for m in tbl_pat.finditer(sent):
+                    mod = (m.group(1) or '').lower()
+                    s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
+                    for tid, _ in expand_callout_expr("Table", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
+                        t_in_s.add(tid)
+                if f_in_s and t_in_s:
+                    matched_in_sent = True
+                    for fid in f_in_s:
+                        fig_body_tables[fid].update(t_in_s)
+            if not matched_in_sent:
+                f_in_line = set()
+                for m in fig_pat.finditer(clean):
+                    mod = (m.group(1) or '').lower()
+                    s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
+                    for fid, _ in expand_callout_expr("Figure", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
+                        f_in_line.add(fid)
+                t_in_line = set()
+                for m in tbl_pat.finditer(clean):
+                    mod = (m.group(1) or '').lower()
+                    s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
+                    for tid, _ in expand_callout_expr("Table", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
+                        t_in_line.add(tid)
+                if len(f_in_line) == 1 and t_in_line:
+                    for fid in f_in_line:
+                        fig_body_tables[fid].update(t_in_line)
+
+        for fid, info in defined_figs.items():
+            leg_tables = set()
+            for m in tbl_pat.finditer(info['text']):
+                mod = (m.group(1) or '').lower()
+                s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
+                for tid, _ in expand_callout_expr("Table", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
+                    leg_tables.add(tid)
+            if leg_tables and fid in fig_body_tables and not (leg_tables & fig_body_tables[fid]):
                 sec8_issues += 1
                 print(
-                    f"  !! SHARED VERBATIM CLAUSE BETWEEN {fid1} ({info1['ptag']}) AND {fid2} ({info2['ptag']}): "
-                    f"\"{shared_phrases[0]}...\" — verify whether a copy-pasted legend condition/timepoint/title was left unedited!"
+                    f"  !! FIGURE-TO-TABLE PAIRING MISMATCH on {fid} ({info['ptag']}): "
+                    f"legend references {sorted(leg_tables)}, whereas main text pairs {fid} with {sorted(fig_body_tables[fid])}!"
                 )
-
-    # 8b. Legend-to-Table vs Body-to-Table pairing check (e.g. Supp Fig 8 legend cites Table 1 while body pairs Supp Fig 8 with Table 2)
-    fig_body_tables = defaultdict(set)
-    for i_ln, raw in enumerate(lines[:body_line_count]):
-        if i_ln in legend_line_indices:
-            continue
-        _, clean = strip_ptag(raw)
-        f_in_line = set()
-        for m in fig_pat.finditer(clean):
-            mod = (m.group(1) or '').lower()
-            s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
-            for fid, _ in expand_callout_expr("Figure", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
-                f_in_line.add(fid)
-        t_in_line = set()
-        for m in tbl_pat.finditer(clean):
-            mod = (m.group(1) or '').lower()
-            s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
-            for tid, _ in expand_callout_expr("Table", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
-                t_in_line.add(tid)
-        if f_in_line and t_in_line:
-            for fid in f_in_line:
-                fig_body_tables[fid].update(t_in_line)
-
-    for fid, info in defined_figs.items():
-        leg_tables = set()
-        for m in tbl_pat.finditer(info['text']):
-            mod = (m.group(1) or '').lower()
-            s_pref = 'EV' if 'expanded' in mod else ('ED' if 'extended' in mod else 'S')
-            for tid, _ in expand_callout_expr("Table", m.group(2), is_supp=bool(m.group(1)), supp_prefix=s_pref):
-                leg_tables.add(tid)
-        if leg_tables and fid in fig_body_tables and not (leg_tables & fig_body_tables[fid]):
-            sec8_issues += 1
-            print(
-                f"  !! FIGURE-TO-TABLE PAIRING MISMATCH on {fid} ({info['ptag']}): "
-                f"legend references {sorted(leg_tables)}, whereas main text pairs {fid} with {sorted(fig_body_tables[fid])}!"
-            )
-        # 8c. Check whether a Table cited in a Figure Legend has a caption/title whose condition tokens conflict with the Figure Legend
-        for tid in sorted(leg_tables):
-            if tid in defined_tables:
-                t_title = defined_tables[tid]['title']
-                t_toks = set(w.lower() for w in re.findall(r'[A-Za-z0-9][A-Za-z0-9_-]{1,}', t_title) if len(w) >= 2)
-                # Extract specific strain/genotype/condition tokens (containing digits, hyphens, or uppercase interior) from the Figure Legend title sentence
-                leg_first_sent = info['text'].split('.')[0]
-                leg_conds = set(
-                    w for w in re.findall(r'\b(?:[A-Za-z0-9]+-[A-Za-z0-9_-]+|[A-Z]{2,}[0-9]*|[A-Za-z]+[0-9]+[A-Za-z0-9]*)\b', leg_first_sent)
-                    if w.lower() not in ('fig', 'figure', 'supplementary', 'table', 'tables', 'extended', 'expanded', 'data', 'view')
+            elif leg_tables and fid in fig_body_tables and (fig_body_tables[fid] - leg_tables):
+                omitted_tbls = sorted(fig_body_tables[fid] - leg_tables)
+                sec8_issues += 1
+                print(
+                    f"  !! FIGURE-TO-TABLE PAIRING ASYMMETRY on {fid} ({info['ptag']}): "
+                    f"legend only cites {sorted(leg_tables)}, whereas main text pairs {fid} with {sorted(fig_body_tables[fid])} (omitting {omitted_tbls} from legend)!"
                 )
-                missing_conds = [c for c in leg_conds if c.lower() not in t_toks]
-                if missing_conds:
-                    # Check if another defined table's title DOES contain those condition tokens
-                    better_tables = []
-                    for other_tid, other_info in defined_tables.items():
-                        if other_tid == tid:
-                            continue
-                        ot_low = other_info['title'].lower()
-                        if all(c.lower() in ot_low for c in missing_conds):
-                            better_tables.append(f"{other_tid} ({other_info['ptag']}: \"{other_info['title'][:80]}\")")
-                    if better_tables:
-                        sec8_issues += 1
-                        print(
-                            f"  !! LEGEND-TO-TABLE CONDITION MISMATCH on {fid} ({info['ptag']}): "
-                            f"legend cites {tid} (\"{t_title[:80]}\"), which lacks legend condition(s) {missing_conds} "
-                            f"— whereas {', '.join(better_tables[:2])} matches!"
-                        )
-        # 8d. Intra-legend duplicate panel sequence detector (e.g., A..B..C followed by another A..B..C pasted from another figure)
-        if '\n' in info['text']:
-            sub_paras = [sp.strip() for sp in info['text'].split('\n') if sp.strip()]
-            if len(sub_paras) >= 2:
-                para_panel_sets = []
-                for sp in sub_paras:
-                    p_lets = extract_legend_panels(sp)
-                    if len(p_lets) >= 2:
-                        para_panel_sets.append((p_lets, sp[:75]))
-                if len(para_panel_sets) >= 2:
-                    seen_p = set()
-                    for p_lets, sp_preview in para_panel_sets:
-                        overlap_p = seen_p & p_lets
-                        if len(overlap_p) >= 2:
+            # 8c. Check whether a Table cited in a Figure Legend has a caption/title whose condition tokens conflict with the Figure Legend
+            for tid in sorted(leg_tables):
+                if tid in defined_tables:
+                    t_title_raw = defined_tables[tid]['title']
+                    t_title = re.sub(
+                        r'^(?:(?:Supplementary|Supplemental|Supp\.?|Expanded\s+View|Extended\s+Data)\s+)?Tables?\s+(?:EV|ED|S)?\d+\s*[.:–—-]?\s*(?:Related\s+to\s+(?:Supplementary\s+|Supplemental\s+)?(?:Figures?|Figs?\.?)\s+(?:EV|ED|S)?\d+[A-Za-z0-9,\s–—-]*[.:–—-]?\s*)?',
+                        '',
+                        t_title_raw,
+                        flags=re.I,
+                    )
+                    t_toks = set(w.lower() for w in re.findall(r'[A-Za-z0-9][A-Za-z0-9_-]{1,}', t_title) if len(w) >= 2)
+                    leg_body_no_hdr = re.sub(
+                        r'^(?:(?:Supplementary|Supplemental|Supp\.?|Expanded\s+View|Extended\s+Data)\s+)?(?:Figures?|Figs?\.?)\s+(?:EV|ED|S)?\d+\s*[.:–—-]?\s*',
+                        '',
+                        info['text'],
+                        flags=re.I,
+                    )
+                    leg_first_sent = leg_body_no_hdr.split('.')[0]
+                    leg_conds = set(
+                        w for w in re.findall(r'\b(?:[A-Za-z0-9]+-[A-Za-z0-9_-]+|[A-Z]{2,}[0-9]*|[A-Za-z]+[0-9]+[A-Za-z0-9]*)\b', leg_first_sent)
+                        if w.lower() not in ('fig', 'figure', 'supplementary', 'table', 'tables', 'extended', 'expanded', 'data', 'view', 'related')
+                    )
+                    missing_conds = [c for c in leg_conds if c.lower() not in t_toks]
+                    if missing_conds:
+                        better_tables = []
+                        for other_tid, other_info in defined_tables.items():
+                            if other_tid == tid:
+                                continue
+                            ot_low = other_info['title'].lower()
+                            if all(c.lower() in ot_low for c in missing_conds):
+                                better_tables.append(f"{other_tid} ({other_info['ptag']}: \"{other_info['title'][:80]}\")")
+                        if better_tables:
                             sec8_issues += 1
                             print(
-                                f"  !! INTRA-LEGEND DUPLICATE PANEL LABELS in {fid} ({info['ptag']}): "
-                                f"panel letters {sorted(overlap_p)} are defined twice across consecutive paragraphs "
-                                f"(second block starts: \"{sp_preview}...\") — check for an accidentally pasted legend paragraph!"
+                                f"  !! LEGEND-TO-TABLE CONDITION MISMATCH on {fid} ({info['ptag']}): "
+                                f"legend cites {tid} (\"{t_title_raw[:80]}\"), which lacks legend condition(s) {missing_conds} "
+                                f"— whereas {', '.join(better_tables[:2])} matches!"
                             )
-                        seen_p.update(p_lets)
+            # 8d. Intra-legend duplicate panel sequence detector (e.g., A..B..C followed by another A..B..C pasted from another figure)
+            if '\n' in info['text']:
+                sub_paras = [sp.strip() for sp in info['text'].split('\n') if sp.strip()]
+                if len(sub_paras) >= 2:
+                    para_panel_sets = []
+                    for sp in sub_paras:
+                        p_lets = set(parse_panel_letters(sp))
+                        if len(p_lets) >= 2:
+                            para_panel_sets.append((p_lets, sp[:75]))
+                    if len(para_panel_sets) >= 2:
+                        seen_p = set()
+                        for p_lets, sp_preview in para_panel_sets:
+                            overlap_p = seen_p & p_lets
+                            if len(overlap_p) >= 2:
+                                sec8_issues += 1
+                                print(
+                                    f"  !! INTRA-LEGEND DUPLICATE PANEL LABELS in {fid} ({info['ptag']}): "
+                                    f"panel letters {sorted(overlap_p)} are defined twice across consecutive paragraphs "
+                                    f"(second block starts: \"{sp_preview}...\") — check for an accidentally pasted legend paragraph!"
+                                )
+                            seen_p.update(p_lets)
+    except Exception as exc:
+        print(f"  [WARN] Section 8 semantic check encountered an internal error: {exc}")
 
     if sec8_issues == 0:
         print("  None detected.")
+    print("\n=== CALLOUT AUDIT COMPLETE ===")
 
 
 if __name__ == '__main__':

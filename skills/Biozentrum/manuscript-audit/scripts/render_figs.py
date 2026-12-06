@@ -113,11 +113,22 @@ def _ensure_pil():
         from PIL import Image, ImageDraw, ImageFont, ImageChops
         return Image, ImageDraw, ImageFont, ImageChops
     except ImportError:
-        if not os.environ.get("_RENDER_FIGS_REEXEC"):
-            for py in _candidate_python_interpreters():
-                env_root = os.path.dirname(os.path.dirname(py))
-                if (glob.glob(os.path.join(env_root, "lib/python*/site-packages/PIL"))
-                        or glob.glob(os.path.join(env_root, "lib/python*/site-packages/fitz"))):
+        for py in _candidate_python_interpreters():
+            env_root = os.path.dirname(os.path.dirname(py))
+            sp_Matches = (
+                glob.glob(os.path.join(env_root, "lib/python*/site-packages/PIL"))
+                + glob.glob(os.path.join(env_root, "lib/python*/site-packages/fitz"))
+            )
+            if sp_Matches:
+                sp_dir = os.path.dirname(sp_Matches[0])
+                if sp_dir not in sys.path:
+                    sys.path.insert(0, sp_dir)
+                try:
+                    from PIL import Image, ImageDraw, ImageFont, ImageChops
+                    return Image, ImageDraw, ImageFont, ImageChops
+                except ImportError:
+                    pass
+                if not os.environ.get("_RENDER_FIGS_REEXEC") and sys.argv and sys.argv[0] not in ("-c", "") and os.path.isfile(sys.argv[0]):
                     os.environ["_RENDER_FIGS_REEXEC"] = "1"
                     os.execv(py, [py] + sys.argv)
         sys.exit(
@@ -594,8 +605,15 @@ def render_page_to_pil(pdf_path, page_1idx, dpi, ref_dpi=200.0):
     )
 
 
-def draw_grid_overlay(im, step_px=100):
-    """Return a copy of `im` with a labeled pixel coordinate grid for easy cropping."""
+def _image_pixels(im):
+    """Return flat list of pixel values from a PIL Image without triggering Pillow 12+ getdata() deprecation warnings."""
+    if hasattr(im, "get_flattened_data"):
+        return list(im.get_flattened_data())
+    return list(im.getdata())
+
+
+def draw_grid_overlay(im, step_px=100, dpi=200, w_pt=None, h_pt=None):
+    """Return a copy of `im` with a labeled pixel coordinate grid and DPI/dimension header bar for accurate cropping."""
     Image, ImageDraw, _, _ = _ensure_pil()
     out = im.copy()
     draw = ImageDraw.Draw(out)
@@ -608,6 +626,11 @@ def draw_grid_overlay(im, step_px=100):
         color = (220, 40, 40) if y % 200 == 0 else (180, 180, 220)
         draw.line([(0, y), (w, y)], fill=color, width=1)
         draw.text((4, y + 2), str(y), fill=(200, 0, 0))
+    pt_info = f" | page={w_pt:.0f}x{h_pt:.0f} pt" if (w_pt and h_pt) else ""
+    banner = f"GRID @ {int(dpi)} dpi | {w}x{h} px{pt_info} | Use --units px --ref-dpi {int(dpi)}"
+    bw = min(w, len(banner) * 7 + 16)
+    draw.rectangle([0, max(0, h - 20), bw, h], fill=(15, 23, 42))
+    draw.text((6, max(0, h - 17)), banner, fill=(255, 255, 255))
     return out
 
 
@@ -798,19 +821,65 @@ def _extract_docx_all_text_stdlib(docx_path):
 
 
 def _lookup_bbox_str_for_token(page_words, token, ref_dpi=200.0):
-    """Find `@200dpi` pixel bounding box(es) for `token` among `page_words` `(word_str, x0, y0, x1, y1)`."""
+    """Find `@200dpi` pixel bounding box(es) and padded line-cluster crop box for `token` among `page_words`."""
     if not page_words:
         return ""
     scale = ref_dpi / 72.0
     hits = []
+    line_crops = []
     t_low = token.lower()
     for w_s, x0, y0, x1, y1 in page_words:
         if t_low in w_s.lower():
             bx = (int(round(x0 * scale)), int(round(y0 * scale)), int(round(x1 * scale)), int(round(y1 * scale)))
             hits.append(f"[{bx[0]}, {bx[1]}, {bx[2]}, {bx[3]}]")
+            # Compute line cluster (words on the same y line within 4 pt and within 90 pt horizontally)
+            cluster = [
+                (wx0, wy0, wx1, wy1)
+                for _, wx0, wy0, wx1, wy1 in page_words
+                if abs(wy0 - y0) <= 4.5 and wx0 >= x0 - 90.0 and wx1 <= x1 + 90.0
+            ]
+            cx0 = max(0, int(round(min(c[0] for c in cluster) * scale)) - 35)
+            cy0 = max(0, int(round(min(c[1] for c in cluster) * scale)) - 25)
+            cx1 = int(round(max(c[2] for c in cluster) * scale)) + 35
+            cy1 = int(round(max(c[3] for c in cluster) * scale)) + 25
+            line_crops.append(f"[{cx0}, {cy0}, {cx1}, {cy1}]")
     if hits:
-        return f" @200dpi_px={hits[0]}" + (f" (+{len(hits)-1} more)" if len(hits) > 1 else "")
+        return (
+            f" @200dpi_px={hits[0]} (recommended_crop_px={line_crops[0]})"
+            + (f" (+{len(hits)-1} more)" if len(hits) > 1 else "")
+        )
     return ""
+
+
+def _describe_char_diff(pdf_tok, docx_tok):
+    """Return an explicit human-readable character diff between two edit-distance-1 tokens so the LLM never guesses."""
+    if len(pdf_tok) == len(docx_tok) + 1:
+        for i in range(len(pdf_tok)):
+            if pdf_tok[:i] + pdf_tok[i + 1:] == docx_tok:
+                ch = pdf_tok[i]
+                return f"extra '{ch}' at pos {i + 1} ('{pdf_tok}' has {pdf_tok.count(ch)}x '{ch}' vs '{docx_tok}' {docx_tok.count(ch)}x '{ch}')"
+    elif len(pdf_tok) + 1 == len(docx_tok):
+        for i in range(len(docx_tok)):
+            if docx_tok[:i] + docx_tok[i + 1:] == pdf_tok:
+                ch = docx_tok[i]
+                return f"missing '{ch}' at pos {i + 1} ('{pdf_tok}' vs '{docx_tok}')"
+    elif len(pdf_tok) == len(docx_tok):
+        diffs = [(i, pdf_tok[i], docx_tok[i]) for i in range(len(pdf_tok)) if pdf_tok[i] != docx_tok[i]]
+        if len(diffs) == 1:
+            idx, c1, c2 = diffs[0]
+            return f"char '{c1}' instead of '{c2}' at pos {idx + 1}"
+        elif len(diffs) == 2:
+            return f"transposed '{diffs[0][1]}{diffs[1][1]}' vs '{diffs[0][2]}{diffs[1][2]}'"
+    return f"'{pdf_tok}' vs '{docx_tok}'"
+
+
+_AXIS_UNIT_FOLLOWERS = {
+    "s", "sec", "ms", "min", "mins", "h", "hr", "hrs", "d", "day", "days", "wk",
+    "dpi", "hpi", "mpi", "nm", "um", "µm", "mm", "cm", "m", "km",
+    "mm", "um", "nm", "pm", "fm", "mg", "ug", "µg", "ng", "pg", "kg", "g",
+    "ml", "ul", "µl", "l", "kda", "da", "bp", "kb", "mb", "hz", "khz", "mhz",
+    "v", "mv", "kv", "%", "°c", "c", "k", "x", "fold", "cells", "rpm", "g",
+}
 
 
 def _detect_axis_tick_anomalies(p_words, page_clean_text, scale=200.0 / 72.0):
@@ -820,9 +889,18 @@ def _detect_axis_tick_anomalies(p_words, page_clean_text, scale=200.0 / 72.0):
     if not p_words:
         return warnings
     num_items = []
-    for w_s, x0, y0, x1, y1 in p_words:
+    for idx_w, (w_s, x0, y0, x1, y1) in enumerate(p_words):
         s_clean = w_s.strip().replace("\u2212", "-")
         if re.fullmatch(r"-?\d+(?:\.\d+)?", s_clean):
+            # Exclude numbers that are immediately followed on the same line by a physical unit token (e.g. '0 s', '30 s', '10 µm')
+            has_unit_follower = False
+            for w2_s, wx0, wy0, wx1, wy1 in p_words:
+                if abs(wy0 - y0) <= 3.5 and 0.0 <= (wx0 - x1) <= 14.0:
+                    if w2_s.strip().lower().rstrip(".,;:") in _AXIS_UNIT_FOLLOWERS:
+                        has_unit_follower = True
+                        break
+            if has_unit_follower:
+                continue
             try:
                 val = float(s_clean)
                 num_items.append((val, s_clean, x0, y0, x1, y1))
@@ -833,11 +911,10 @@ def _detect_axis_tick_anomalies(p_words, page_clean_text, scale=200.0 / 72.0):
 
     # Group into horizontal alignments (same y0 within 4 pt) and vertical alignments (same x0 within 6 pt or x1 within 6 pt)
     clusters = []
-    # Horizontal clusters
     by_y = sorted(num_items, key=lambda t: (round(t[3] / 4.0), t[2]))
     cur = []
     for item in by_y:
-        if not cur or abs(item[3] - cur[-1][3]) <= 4.5:
+        if not cur or abs(item[3] - cur[-1][3]) <= 4.0:
             cur.append(item)
         else:
             if len(cur) >= 4:
@@ -846,11 +923,10 @@ def _detect_axis_tick_anomalies(p_words, page_clean_text, scale=200.0 / 72.0):
     if len(cur) >= 4:
         clusters.append(("horizontal", sorted(cur, key=lambda t: t[2])))
 
-    # Vertical clusters (left-aligned or right-aligned y-axis ticks)
     by_x = sorted(num_items, key=lambda t: (round(t[4] / 6.0), t[3]))
     cur = []
     for item in by_x:
-        if not cur or abs(item[4] - cur[-1][4]) <= 6.5 or abs(item[2] - cur[-1][2]) <= 6.5:
+        if not cur or abs(item[4] - cur[-1][4]) <= 5.5 or abs(item[2] - cur[-1][2]) <= 5.5:
             cur.append(item)
         else:
             if len(cur) >= 4:
@@ -865,13 +941,24 @@ def _detect_axis_tick_anomalies(p_words, page_clean_text, scale=200.0 / 72.0):
     )
     seen_seqs = set()
     for orient, seq in clusters:
-        # Split sub-sequences if gap is huge (> 160 pt)
+        # Compute pairwise gaps along the axis and split when a gap exceeds 2.2x median step OR when values restart at 0
+        raw_gaps = []
+        for idx_s in range(len(seq) - 1):
+            p_it, n_it = seq[idx_s], seq[idx_s + 1]
+            g = abs(n_it[2] - p_it[4]) if orient == "horizontal" else abs(n_it[3] - p_it[5])
+            if g <= 140.0:
+                raw_gaps.append(g)
+        med_gap = sorted(raw_gaps)[len(raw_gaps) // 2] if raw_gaps else 50.0
+        max_allowed_gap = min(130.0, max(28.0, med_gap * 2.2))
+
         sub_seqs = []
         sub = [seq[0]]
         for item in seq[1:]:
             prev = sub[-1]
             dist = abs(item[2] - prev[4]) if orient == "horizontal" else abs(item[3] - prev[5])
-            if dist <= 140.0:
+            # Also detect multi-panel axis reset (e.g., [0, 50, 100, 0, 50, 100])
+            restarts_at_zero = (len(sub) >= 2 and item[0] == 0.0 and prev[0] > 0.0 and sub[0][0] >= 0.0)
+            if dist <= max_allowed_gap and not restarts_at_zero:
                 sub.append(item)
             else:
                 if len(sub) >= 4:
@@ -887,6 +974,10 @@ def _detect_axis_tick_anomalies(p_words, page_clean_text, scale=200.0 / 72.0):
             if seq_key in seen_seqs:
                 continue
             seen_seqs.add(seq_key)
+            # Skip flattened powers of 10 (e.g. 10^4, 10^6, 10^8, 10^10 extracted as '104', '106', '108', '1010')
+            pow10_like = [s for s in strs if s not in ("0", "1") and re.fullmatch(r"10[-+]?\d{1,2}", s)]
+            if len(pow10_like) >= max(3, len([s for s in strs if s not in ("0", "1")]) - 1):
+                continue
             bx0 = int(round(min(t[2] for t in sseq) * scale))
             by0 = int(round(min(t[3] for t in sseq) * scale))
             bx1 = int(round(max(t[4] for t in sseq) * scale))
@@ -963,12 +1054,18 @@ def print_pdf_page_text_map(pdf_path, compare_txt_path=None, extra_txt_paths=Non
     ms_text = "\n".join(ms_text_parts)
     ms_alnum_ids = set()
     ms_words = set()
+    ms_bigrams = {}  # w1_low -> set of w2_low (for 2-word phrase typo checks like 'exponential pase' vs 'exponential phase')
     fig_legends_by_id = {}  # normalized fig id like '1', 'S3', 'EV2' -> legend text
     if ms_text:
         for tok in _ID_TOKEN_PAT.findall(ms_text):
             ms_alnum_ids.add(tok)
         for w in re.findall(r"\b[a-zA-Z]{6,}\b", ms_text):
             ms_words.add(w.lower())
+        ms_tok_seq = [w.lower() for w in re.findall(r"\b[a-zA-Z]{4,}\b", ms_text)]
+        for k_w in range(len(ms_tok_seq) - 1):
+            w1_l, w2_l = ms_tok_seq[k_w], ms_tok_seq[k_w + 1]
+            if len(w1_l) >= 5 and len(w2_l) >= 4:
+                ms_bigrams.setdefault(w1_l, set()).add(w2_l)
         # Parse per-figure legends so we can cross-check short reporter/construct tokens per figure
         cur_fig_id = None
         for ln in ms_text.splitlines():
@@ -1039,6 +1136,17 @@ def print_pdf_page_text_map(pdf_path, compare_txt_path=None, extra_txt_paths=Non
                 f"         !! [RASTER-HEAVY PAGE WARNING] Page {i+1} contains only {n_vec_words} vector word(s); "
                 f"labels/axes are rasterized or outlined — MUST visually inspect rendered PNG at >=200 DPI!"
             )
+            # Compute @200dpi content bounding box automatically so models have exact pixel coordinates even on 0-vector-word pages
+            try:
+                Image, _, _, ImageChops = _ensure_pil()
+                im_r = render_page_to_pil(pdf_path, i + 1, 100)
+                bg_r = Image.new("RGB", im_r.size, (255, 255, 255))
+                bb_100 = ImageChops.difference(im_r, bg_r).getbbox()
+                if bb_100:
+                    bb_200 = [bb_100[0] * 2, bb_100[1] * 2, bb_100[2] * 2, bb_100[3] * 2]
+                    print(f"         [RASTER CONTENT BBOX @200dpi_px={bb_200} (use `--units px --ref-dpi 200` for crops/annotations)]")
+            except Exception:
+                pass
         elif n_raster_imgs >= 1:
             print(
                 f"         !! [MIXED VECTOR + RASTER PAGE WARNING] Page {i+1} has {n_vec_words} vector words AND "
@@ -1051,16 +1159,23 @@ def print_pdf_page_text_map(pdf_path, compare_txt_path=None, extra_txt_paths=Non
             print(f"         !! [AXIS TICK SEQUENCE ANOMALY] Page {i+1}: {ax_warn}")
 
         if ms_text and clean and not garbled_font:
+            # Collapse kerning-split single-character tokens (e.g. 'N a C l', 'S u c r o s e') before word-level checks
+            clean_unkerned = re.sub(
+                r"\b([A-Za-z])(?:\s+([A-Za-z])){2,}\b",
+                lambda m: re.sub(r"\s+", "", m.group(0)),
+                clean,
+            )
             # 1. Check PDF strain/construct/gene/FP tokens that are absent from manuscript text but within edit-distance 1 of a manuscript token
-            pdf_ids = set(_ID_TOKEN_PAT.findall(clean))
+            pdf_ids = set(_ID_TOKEN_PAT.findall(clean_unkerned))
             for pid in sorted(pdf_ids):
                 if pid not in ms_alnum_ids and pid not in ms_text:
                     near = [mid for mid in sorted(ms_alnum_ids) if _edit_dist_le1(pid, mid)]
                     if near:
                         bbox_s = _lookup_bbox_str_for_token(p_words, pid)
-                        print(f"         !! PDF-vs-DOCX ID MISMATCH on Page {i+1}: PDF has '{pid}'{bbox_s} (0x in DOCX), whereas DOCX has {near}!")
+                        diff_s = _describe_char_diff(pid, near[0])
+                        print(f"         !! PDF-vs-DOCX ID MISMATCH on Page {i+1}: PDF has '{pid}'{bbox_s} (0x in DOCX), whereas DOCX has {near} [{diff_s}]!")
             # 2. Check for baked-in spelling typos in >=6-letter words inside the PDF
-            pdf_words = set(re.findall(r"\b[a-zA-Z]{6,}\b", clean))
+            pdf_words = set(re.findall(r"\b[a-zA-Z]{6,}\b", clean_unkerned))
             for pw in sorted(pdf_words):
                 pw_low = pw.lower()
                 if pw_low not in ms_words:
@@ -1072,8 +1187,26 @@ def print_pdf_page_text_map(pdf_path, compare_txt_path=None, extra_txt_paths=Non
                     ]
                     if near_w:
                         bbox_s = _lookup_bbox_str_for_token(p_words, pw)
-                        print(f"         !! SUSPECTED IN-FIGURE TYPO on Page {i+1}: PDF text has '{pw}'{bbox_s} (0x in DOCX; compare DOCX '{near_w[0]}')")
-            # 3. Per-figure legend vs in-figure fluorescent reporter / tag label cross-check (e.g. Fig S3 has 'mNG' in figure vs 'mGL' in legend)
+                        diff_s = _describe_char_diff(pw_low, near_w[0])
+                        print(f"         !! SUSPECTED IN-FIGURE TYPO on Page {i+1}: PDF text has '{pw}'{bbox_s} (0x in DOCX; compare DOCX '{near_w[0]}' — {diff_s})")
+            # 2b. Check 2-word phrases where w1 (>=5 chars) matches DOCX and w2 (4..5 chars) is 0x in DOCX and edit-distance 1 from a DOCX bigram partner (e.g. 'exponential pase' -> 'exponential phase')
+            pdf_tok_seq = re.findall(r"\b[a-zA-Z]{4,}\b", clean_unkerned)
+            seen_bg_typos = set()
+            for k_w in range(len(pdf_tok_seq) - 1):
+                pw1, pw2 = pdf_tok_seq[k_w], pdf_tok_seq[k_w + 1]
+                pw1_l, pw2_l = pw1.lower(), pw2.lower()
+                if len(pw1_l) >= 5 and 4 <= len(pw2_l) <= 5 and pw1_l in ms_bigrams and pw2_l not in ms_bigrams[pw1_l]:
+                    if not re.search(rf"\b{re.escape(pw2_l)}\b", ms_text, re.I):
+                        near_w2 = [mw2 for mw2 in sorted(ms_bigrams[pw1_l]) if _edit_dist_le1(pw2_l, mw2)]
+                        if near_w2 and (pw1_l, pw2_l) not in seen_bg_typos:
+                            seen_bg_typos.add((pw1_l, pw2_l))
+                            bbox_s = _lookup_bbox_str_for_token(p_words, pw2) or _lookup_bbox_str_for_token(p_words, pw1)
+                            diff_s = _describe_char_diff(pw2_l, near_w2[0])
+                            print(
+                                f"         !! SUSPECTED IN-FIGURE TYPO on Page {i+1}: PDF phrase '{pw1} {pw2}'{bbox_s} "
+                                f"('{pw2}' is 0x in DOCX; compare DOCX '{pw1} {near_w2[0]}' — {diff_s})"
+                            )
+            # 3. Per-figure & per-panel legend vs in-figure fluorescent reporter / tag label cross-check (e.g. Fig S3 has 'mNG' in figure vs 'mGL' in legend)
             page_fig_id = None
             for lbl in labels:
                 m_fid = re.search(r"(?:Figure|Fig\.?)\s*((?:EV|ED|S)?\d+)", lbl, re.I)
@@ -1101,6 +1234,65 @@ def print_pdf_page_text_map(pdf_path, compare_txt_path=None, extra_txt_paths=Non
                                 f"figure text layer contains '{pr}'{bbox_s}, whereas the Figure {page_fig_id} legend "
                                 f"only mentions {leg_reps}!"
                             )
+                # Also split the figure legend by panel letter (A), (B)... and scan main-text callouts when >=2 reporters exist
+                all_ms_reps = [rt for rt in _REPORTER_TOKS if re.search(r"\b" + re.escape(rt) + r"\b", ms_text)]
+                if len(set(r.lower() for r in (page_reps + leg_reps + all_ms_reps))) >= 2 and page_reps:
+                    panel_segs = re.split(r"(?=\([A-Za-z]\)|\b[A-Z]\s*[.:]\s+[A-Z])", leg_blob)
+                    panel_rep_map = {}
+                    for pseg in panel_segs:
+                        m_pl = re.match(r"^(?:\(([A-Za-z])\)|([A-Z])\s*[.:])", pseg.strip())
+                        if m_pl:
+                            plet = (m_pl.group(1) or m_pl.group(2)).upper()
+                            preps = [rt for rt in _REPORTER_TOKS if re.search(r"\b" + re.escape(rt) + r"\b", pseg)]
+                            if preps:
+                                panel_rep_map[plet] = preps
+                    # Also scan main-text callout sentences for (Fig. <page_fig_id><panel>)
+                    for m_co in re.finditer(
+                        rf"([^.!?\n]*?\b(?:Figure|Fig\.?)\s*{re.escape(page_fig_id)}([A-Za-z])\b[^.!?\n]*)",
+                        ms_text,
+                        re.I,
+                    ):
+                        s_co, plet = m_co.group(1), m_co.group(2).upper()
+                        creps = [rt for rt in _REPORTER_TOKS if re.search(r"\b" + re.escape(rt) + r"\b", s_co)]
+                        if creps:
+                            cur_r = panel_rep_map.setdefault(plet, [])
+                            for cr in creps:
+                                if cr not in cur_r:
+                                    cur_r.append(cr)
+                    if panel_rep_map:
+                        print(
+                            f"         [Panel-Level Reporter Map (Figure {page_fig_id})]: Legend/text specifies {panel_rep_map} "
+                            f"vs PDF page tokens {page_reps} — verify each panel's in-figure label matches its panel legend/callout!"
+                        )
+                # 3b. Cross-check statistical estimators & quantitative axis metrics between PDF figure text and Figure legend
+                _STAT_CONFLICT_PAIRS = [
+                    (r"\bmean\b", r"\bmedian\b", "mean", "median"),
+                    (r"\bmedian\b", r"\bmean\b", "median", "mean"),
+                    (r"\bPSMs?\b", r"\bprotein\s+groups?\b", "PSM(s)", "protein groups"),
+                    (r"\bZ-?scores?\b", r"\blog2?[- ]?CPMs?\b", "Z-score", "log-CPM"),
+                ]
+                for pat_fig, pat_leg, lbl_fig, lbl_leg in _STAT_CONFLICT_PAIRS:
+                    if (
+                        re.search(pat_fig, clean, re.I)
+                        and not re.search(pat_fig, leg_blob, re.I)
+                        and re.search(pat_leg, leg_blob, re.I)
+                        and not re.search(pat_leg, clean, re.I)
+                    ):
+                        m_tok = re.search(pat_fig, clean, re.I)
+                        bbox_s = _lookup_bbox_str_for_token(p_words, m_tok.group(0)) if m_tok else ""
+                        print(
+                            f"         !! [FIGURE-VS-LEGEND METRIC/STAT MISMATCH] Page {i+1} (Figure {page_fig_id}): "
+                            f"in-figure axis/label states '{lbl_fig}'{bbox_s} (0x in Figure {page_fig_id} legend), "
+                            f"whereas the Figure {page_fig_id} legend describes '{lbl_leg}'!"
+                        )
+            # 4. Multi-row 'Merge'/'Overlay' brightfield/DIC channel consistency check
+            merge_words = [(w_s, x0, y0, x1, y1) for (w_s, x0, y0, x1, y1) in p_words if w_s.lower() in ("merge", "merged", "overlay")]
+            if len(merge_words) >= 3 or (clean.lower().count("merge") >= 2 and re.search(r"\b(?:DIC|Brightfield|BF|Phase)\b", clean, re.I)):
+                print(
+                    f"         [MULTI-ROW MERGE CHANNEL CHECK] Page {i+1} contains multi-channel 'Merge' panels alongside "
+                    f"brightfield/DIC/fluorescence channels — visually verify across ALL rows that every 'Merge' panel "
+                    f"includes the same channels (check for any 'Merge' row with a pure-black background missing the DIC/brightfield layer)!"
+                )
 
 
 def _is_video_file(path):
@@ -1173,6 +1365,18 @@ def _probe_video_pure_python(vpath):
                 _, scnt = struct.unpack(">II", blob[pos + 8:pos + 16])
                 if 1 <= scnt <= 1000000 and scnt > total_frames:
                     total_frames = scnt
+        if total_frames == 0:
+            for m_stts in re.finditer(rb"stts", blob):
+                pos = m_stts.start()
+                if pos + 16 <= len(blob):
+                    entry_cnt = struct.unpack(">I", blob[pos + 8:pos + 12])[0]
+                    if 1 <= entry_cnt <= 5000 and pos + 12 + entry_cnt * 8 <= len(blob):
+                        scnt_sum = sum(
+                            struct.unpack(">II", blob[pos + 12 + k * 8:pos + 20 + k * 8])[0]
+                            for k in range(entry_cnt)
+                        )
+                        if 1 <= scnt_sum <= 1000000 and scnt_sum > total_frames:
+                            total_frames = scnt_sum
         if duration > 0 and total_frames > 0:
             fps = total_frames / duration
         for m_tk in re.finditer(rb"tkhd", blob):
@@ -1242,10 +1446,11 @@ def _extract_avi_frames_pure_python(vpath, outdir, stem, n_frames, duration):
     return extracted
 
 
-def find_text_in_pdf(pdf_path, query, units="px", ref_dpi=200.0):
+def find_text_in_pdf(pdf_path, query, units="px", ref_dpi=200.0, page_filter=None):
     """Locate exact bounding-box coordinates for `query` across all pages of `pdf_path` (supports PyMuPDF or Poppler `pdftotext -bbox`)."""
     fitz = _get_fitz()
     sizes = get_pdf_page_sizes_pt(pdf_path)
+    allowed_pages = set(parse_pages(page_filter, len(sizes))) if page_filter else None
     scale = (ref_dpi / 72.0) if units == "px" else 1.0
     print(f"=== FIND-TEXT IN PDF: '{query}' in {os.path.basename(pdf_path)} (units={units}, ref_dpi={ref_dpi:.0f}) ===")
     total_hits = 0
@@ -1253,6 +1458,8 @@ def find_text_in_pdf(pdf_path, query, units="px", ref_dpi=200.0):
     if fitz is not None:
         doc = fitz.open(pdf_path)
         for page_idx, page in enumerate(doc):
+            if allowed_pages and (page_idx + 1) not in allowed_pages:
+                continue
             rects = page.search_for(query)
             for r in rects:
                 total_hits += 1
@@ -1283,6 +1490,8 @@ def find_text_in_pdf(pdf_path, query, units="px", ref_dpi=200.0):
 
     q_parts = [p.lower() for p in query.strip().split() if p.strip()]
     for page_idx, wlist in enumerate(pages_words):
+        if allowed_pages and (page_idx + 1) not in allowed_pages:
+            continue
         w_pt, h_pt = sizes[page_idx] if page_idx < len(sizes) else (612.0, 792.0)
         pw_px, ph_px = int(round(w_pt * scale)), int(round(h_pt * scale))
         pad_x, pad_y = int(round(20 * scale)), int(round(14 * scale))
@@ -1483,11 +1692,44 @@ def inspect_and_storyboard_videos(target, outdir, n_frames=6, compare_txt_path=N
         if has_audio:
             print("  !! NOTE: Video contains an audio track — verify whether unintentional microphone/room audio is present.")
 
-        # Print companion or manuscript video legend text (if discovered) so the reviewer can compare FPS, frame count, and duration
+        # Print companion or manuscript video legend text (if discovered) and automatically verify FPS, frame count, and time-series intervals
         m_vn = re.search(r"(?:Movie|Video|SV)[_\s-]*(?:EV|ED|S)?\s*(\d+)", vname, re.I)
         if m_vn and m_vn.group(1) in legend_texts_by_num:
             for leg_s in legend_texts_by_num[m_vn.group(1)]:
                 print(f"  Legend text: {leg_s[:320]}")
+                # 1. FPS check
+                m_fps_leg = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:frames?\s*/\s*s(?:ec(?:ond)?)?|fps|frames?\s+per\s+second)\b", leg_s, re.I)
+                if m_fps_leg and fps_val > 0:
+                    claimed_fps = float(m_fps_leg.group(1))
+                    if abs(claimed_fps - fps_val) > max(1.0, 0.1 * claimed_fps):
+                        print(
+                            f"  !! [VIDEO FPS MISMATCH] {vname}: Legend states '{m_fps_leg.group(0)}' ({claimed_fps:g} fps), "
+                            f"but container metadata has {fps_val:.2f} fps ({total_frames} frames over {duration:.2f}s)!"
+                        )
+                # 2. Explicit frame count check
+                for m_fc_leg in re.finditer(r"\b(\d+)\s+frames?\b(?!\s*(?:/|\s*per\s+)\s*s)", leg_s, re.I):
+                    claimed_fc = int(m_fc_leg.group(1))
+                    if total_frames > 0 and abs(claimed_fc - total_frames) >= 1 and claimed_fc >= 3:
+                        print(
+                            f"  !! [VIDEO FRAME COUNT MISMATCH] {vname}: Legend states '{m_fc_leg.group(0)}', "
+                            f"but container has {total_frames} frames!"
+                        )
+                # 3. Time-series start..end interval vs frame count check (e.g. 'from 0 to 100 min ... every 5 min' -> 21 frames vs 20 frames)
+                m_ts_leg = re.search(
+                    r"\b(?:from\s+)?(\d+(?:\.\d+)?)\s*(?:to|[\u2013\u2014-])\s*(\d+(?:\.\d+)?)\s*(min(?:utes?)?|s(?:ec(?:onds?)?)?|h(?:ours?|r)?)\b.*?\b(?:every|interval(?:s)?\s+of|step(?:s)?\s+of)\s+(\d+(?:\.\d+)?)\s*(?:min|s|h)",
+                    leg_s,
+                    re.I,
+                )
+                if m_ts_leg and total_frames > 0:
+                    t0, t1, _, dt = float(m_ts_leg.group(1)), float(m_ts_leg.group(2)), m_ts_leg.group(3), float(m_ts_leg.group(4))
+                    if dt > 0 and t1 > t0:
+                        expected_inclusive = int(round((t1 - t0) / dt)) + 1
+                        if abs(expected_inclusive - total_frames) == 1:
+                            print(
+                                f"  !! [VIDEO TIME-SERIES FRAME COUNT OFF-BY-ONE] {vname}: Legend describes time series "
+                                f"from {t0:g} to {t1:g} every {dt:g} ({expected_inclusive} inclusive timepoints), "
+                                f"but video container has {total_frames} frames ({total_frames} frames @ {fps_val:.2f} fps = {duration:.2f}s)!"
+                            )
 
         extracted_frames = []
         if ffmpeg:
@@ -1526,7 +1768,7 @@ def inspect_and_storyboard_videos(target, outdir, n_frames=6, compare_txt_path=N
                 im = _open_image_white_bg(fp)
                 try:
                     g_small = im.convert("L").resize((64, 64))
-                    px_vals = list(g_small.getdata())
+                    px_vals = _image_pixels(g_small)
                     if prev_gray_small is not None and len(px_vals) == len(prev_gray_small):
                         mad = sum(abs(a - b) for a, b in zip(px_vals, prev_gray_small)) / float(len(px_vals))
                         frame_deltas.append((idx, prev_ts, ts, mad))
@@ -1574,7 +1816,7 @@ def _validate_crop_content(cropped_im, out_path, x0, y0, x1, y1):
         small = cropped_im.convert("RGB")
         if small.width > 240 or small.height > 240:
             small = small.resize((min(240, small.width), min(240, small.height)))
-        pxs = list(small.getdata())
+        pxs = _image_pixels(small)
         if not pxs:
             return
         non_white = sum(1 for r, g, b in pxs if r < 245 or g < 245 or b < 245)
@@ -1586,34 +1828,87 @@ def _validate_crop_content(cropped_im, out_path, x0, y0, x1, y1):
                 f"Re-locate with `render_figs.py find-text` or `render --grid` and re-crop!"
             )
             return
-        # Check if dark text/ink (<165 luminance) touches outer 1px borders extensively
+        # Check if dark text/ink (<165 luminance) touches outer 2px borders on light-background figures
         w_s, h_s = small.width, small.height
-        if w_s >= 20 and h_s >= 20:
+        if w_s >= 24 and h_s >= 24:
+            def _lum3(rgb):
+                return rgb[0] + rgb[1] + rgb[2]
+
             def _is_dark(rgb):
-                return (rgb[0] + rgb[1] + rgb[2]) < 495
-            top_dark = sum(1 for x in range(w_s) if _is_dark(pxs[x])) / float(w_s)
-            bot_dark = sum(1 for x in range(w_s) if _is_dark(pxs[(h_s - 1) * w_s + x])) / float(w_s)
-            left_dark = sum(1 for y in range(h_s) if _is_dark(pxs[y * w_s])) / float(h_s)
-            right_dark = sum(1 for y in range(h_s) if _is_dark(pxs[y * w_s + (w_s - 1)])) / float(h_s)
+                return _lum3(rgb) < 495
+
+            overall_dark_frac = sum(1 for rgb in pxs if _is_dark(rgb)) / float(len(pxs))
+            # Skip border-ink warning on dark-background images (e.g. fluorescence micrographs)
+            if overall_dark_frac > 0.30:
+                return
+
+            def _edge_slices_text(edge_coords, inner_coords):
+                edge_lums = [_lum3(pxs[idx]) for idx in edge_coords]
+                inner_lums = [_lum3(pxs[idx]) for idx in inner_coords]
+                edge_dark = sum(1 for v in edge_lums if v < 495) / float(len(edge_lums))
+                inner_dark = sum(1 for v in inner_lums if v < 495) / float(len(inner_lums))
+                if edge_dark <= 0.12 or edge_dark > 0.55:
+                    return False
+                # If an interior strip 6px inside is equally or more dark, the border is intersecting a dark panel/image background, not slicing text
+                if inner_dark >= edge_dark * 0.85 and inner_dark > 0.18:
+                    return False
+                mean_l = sum(edge_lums) / float(len(edge_lums))
+                var_l = sum((v - mean_l) ** 2 for v in edge_lums) / float(len(edge_lums))
+                return (var_l ** 0.5) >= 65.0
+
             clipped = []
-            if top_dark > 0.18:
+            if _edge_slices_text([x for x in range(w_s)], [6 * w_s + x for x in range(w_s)]):
                 clipped.append("top")
-            if bot_dark > 0.18:
+            if _edge_slices_text([(h_s - 1) * w_s + x for x in range(w_s)], [(h_s - 7) * w_s + x for x in range(w_s)]):
                 clipped.append("bottom")
-            if left_dark > 0.18:
+            if _edge_slices_text([y * w_s for y in range(h_s)], [y * w_s + 6 for y in range(h_s)]):
                 clipped.append("left")
-            if right_dark > 0.18:
+            if _edge_slices_text([y * w_s + (w_s - 1) for y in range(h_s)], [y * w_s + (w_s - 7) for y in range(h_s)]):
                 clipped.append("right")
             if clipped and len(clipped) <= 3:
                 print(
-                    f"  [NOTE: Crop border check] {out_path} has dark pixels along {', '.join(clipped)} edge(s) — "
-                    f"verify that panel headers or axis labels are not clipped (pass `--pad 15` to add padding)."
+                    f"  !! [CROP BORDER-INK SLICING WARNING] {out_path} has dark ink/text sliced along {', '.join(clipped)} edge(s) — "
+                    f"inspect contact_sheet.png and re-crop with `--pad 20` or wider coordinates so panel titles/axis labels are not cut!"
                 )
     except Exception:
         pass
 
 
-def _perform_single_crop(im, w_pt, h_pt, x0, y0, x1, y1, dpi, units, ref_dpi, out_path, page_1idx, explicit_units=False, pad_px=0):
+def _build_contact_sheet(crops_dir, out=None, cols=3):
+    """Build a red-bordered thumbnail contact sheet of all crops in `crops_dir`."""
+    if not crops_dir or not os.path.isdir(crops_dir):
+        return
+    try:
+        Image, ImageDraw, _, _ = _ensure_pil()
+        if not out:
+            out = os.path.join(crops_dir, "contact_sheet.png")
+        files = sorted(
+            f for f in os.listdir(crops_dir)
+            if f.lower().endswith((".png", ".jpg", ".jpeg")) and not f.startswith("contact_sheet")
+        )
+        if not files:
+            return
+        cell_w, cell_h = 480, 360
+        rows = (len(files) + cols - 1) // cols
+        sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (242, 244, 247))
+        draw = ImageDraw.Draw(sheet)
+        for idx, fname in enumerate(files):
+            r, c = divmod(idx, cols)
+            im = _open_image_white_bg(os.path.join(crops_dir, fname))
+            orig_w, orig_h = im.size
+            im.thumbnail((cell_w - 24, cell_h - 42))
+            x = c * cell_w + 12
+            y = r * cell_h + 30
+            sheet.paste(im, (x, y))
+            draw.rectangle([x - 1, y - 1, x + im.width + 1, y + im.height + 1], outline=(200, 30, 30), width=2)
+            draw.text((c * cell_w + 12, r * cell_h + 8), f"{fname} ({orig_w}x{orig_h})", fill=(15, 23, 42))
+        sheet.save(out)
+        print(f"Saved contact sheet with {len(files)} crops to {out} ({sheet.width}x{sheet.height} px)")
+    except Exception:
+        pass
+
+
+def _perform_single_crop(im, w_pt, h_pt, x0, y0, x1, y1, dpi, units, ref_dpi, out_path, page_1idx, explicit_units=False, pad_px=0.0):
     eff_units = units
     if not explicit_units and units == "pt" and (x1 > w_pt * 1.05 or y1 > h_pt * 1.05):
         eff_units = "px"
@@ -1633,12 +1928,26 @@ def _perform_single_crop(im, w_pt, h_pt, x0, y0, x1, y1, dpi, units, ref_dpi, ou
     else:
         sys.exit(f"Unknown --units '{eff_units}' (use pt, px, or frac)")
 
-    pad_render = int(round(pad_px * (dpi / ref_dpi))) if pad_px > 0 else 0
+    raw_x0 = int(round(x0 * scale_x))
+    raw_y0 = int(round(y0 * scale_y))
+    raw_x1 = int(round(x1 * scale_x))
+    raw_y1 = int(round(y1 * scale_y))
+    pad_f = float(pad_px or 0.0)
+    if 0.0 < pad_f < 1.0:
+        pad_x_render = int(round(max(1, raw_x1 - raw_x0) * pad_f))
+        pad_y_render = int(round(max(1, raw_y1 - raw_y0) * pad_f))
+    elif pad_f >= 1.0:
+        pad_x_render = int(round(pad_f * (dpi / ref_dpi)))
+        pad_y_render = pad_x_render
+    else:
+        pad_x_render = 0
+        pad_y_render = 0
+
     box = (
-        max(0, int(round(x0 * scale_x)) - pad_render),
-        max(0, int(round(y0 * scale_y)) - pad_render),
-        min(im.width, int(round(x1 * scale_x)) + pad_render),
-        min(im.height, int(round(y1 * scale_y)) + pad_render),
+        max(0, raw_x0 - pad_x_render),
+        max(0, raw_y0 - pad_y_render),
+        min(im.width, raw_x1 + pad_x_render),
+        min(im.height, raw_y1 + pad_y_render),
     )
     if box[2] <= box[0] or box[3] <= box[1]:
         sys.exit(
@@ -1712,11 +2021,12 @@ def main():
 
     if cmd in ('find-text', 'search-text'):
         if len(sys.argv) < 4:
-            sys.exit("Usage: render_figs.py find-text PDF_FILE QUERY [--units px --ref-dpi 200]")
+            sys.exit("Usage: render_figs.py find-text PDF_FILE QUERY [--units px --ref-dpi 200 --page 1]")
         pdf, query = sys.argv[2], sys.argv[3]
         units = opt('--units', 'px')
         ref_dpi = float(opt('--ref-dpi', 200))
-        find_text_in_pdf(pdf, query, units=units, ref_dpi=ref_dpi)
+        page_f = opt('--page', None) or opt('--pages', None)
+        find_text_in_pdf(pdf, query, units=units, ref_dpi=ref_dpi, page_filter=page_f)
         return
 
     if cmd in ('video', 'videos', 'extract-frames'):
@@ -1747,7 +2057,7 @@ def main():
             print(f"{out_path}: {im.width}x{im.height} px (page {w_pt:.0f}x{h_pt:.0f} pt, content_bbox_px={bbox})")
             if want_grid:
                 grid_path = os.path.join(outdir, f"{prefix}_{p}_grid.png")
-                draw_grid_overlay(im).save(grid_path)
+                draw_grid_overlay(im, dpi=dpi, w_pt=w_pt, h_pt=h_pt).save(grid_path)
                 print(f"  + grid overlay: {grid_path}")
         return
 
@@ -1755,7 +2065,8 @@ def main():
         pdf = sys.argv[2]
         page_1idx = int(sys.argv[3])
         dpi = int(opt('--dpi', 400))
-        pad_px = int(opt('--pad', 0))
+        pad_px = float(opt('--pad', 0))
+        want_grid = '--grid' in sys.argv
         explicit_units = '--units' in sys.argv
         units = opt('--units', 'pt')
         ref_dpi = float(opt('--ref-dpi', 200))
@@ -1786,31 +2097,90 @@ def main():
         w_pt, h_pt = sizes[page_1idx - 1]
         im = render_page_to_pil(pdf, page_1idx, dpi)
         _perform_single_crop(im, w_pt, h_pt, x0, y0, x1, y1, dpi, units, ref_dpi, out, page_1idx, explicit_units=explicit_units, pad_px=pad_px)
+        if want_grid and os.path.isfile(out):
+            c_im = _open_image_white_bg(out)
+            g_out = os.path.splitext(out)[0] + "_grid.png"
+            draw_grid_overlay(c_im, step_px=50, dpi=dpi).save(g_out)
+            print(f"  + crop grid overlay: {g_out}")
         return
 
     if cmd == 'batch-crop':
         dpi = int(opt('--dpi', 400))
-        pad_px = int(opt('--pad', 0))
+        pad_px = float(opt('--pad', 0))
         explicit_units = '--units' in sys.argv
         units = opt('--units', 'px')
         ref_dpi = float(opt('--ref-dpi', 200))
-        if sys.argv[2].lower().endswith('.json') and os.path.isfile(sys.argv[2]):
-            specs = json.load(open(sys.argv[2], encoding='utf-8'))
+        spec_json_arg = opt('--spec', None) or (sys.argv[2] if sys.argv[2].lower().endswith('.json') else None)
+        if spec_json_arg and os.path.isfile(spec_json_arg):
+            raw_spec = json.load(open(spec_json_arg, encoding='utf-8'))
+            top_pdf = None
+            top_out_dir = opt('--out-dir', None) or opt('--outdir', None)
+            top_dpi = dpi
+            top_units = units
+            top_ref_dpi = ref_dpi
+            top_pad = pad_px
+            top_explicit_units = explicit_units
+            if isinstance(raw_spec, dict):
+                top_pdf = raw_spec.get('pdf') or raw_spec.get('file') or raw_spec.get('input')
+                top_out_dir = top_out_dir or raw_spec.get('out_dir') or raw_spec.get('outdir') or raw_spec.get('output_dir')
+                if 'dpi' in raw_spec:
+                    top_dpi = int(raw_spec['dpi'])
+                if 'units' in raw_spec:
+                    top_units = raw_spec['units']
+                    top_explicit_units = True
+                if 'ref_dpi' in raw_spec:
+                    top_ref_dpi = float(raw_spec['ref_dpi'])
+                if 'pad' in raw_spec:
+                    top_pad = float(raw_spec['pad'])
+                specs = (
+                    raw_spec.get('crops')
+                    or raw_spec.get('tasks')
+                    or raw_spec.get('items')
+                    or raw_spec.get('specs')
+                    or []
+                )
+            elif isinstance(raw_spec, list):
+                specs = raw_spec
+            else:
+                sys.exit(f"ERROR: Unsupported JSON structure in {spec_json_arg} (expected list or dict with 'crops').")
             # Group by (pdf, page, dpi) so each page is rendered only once
             grouped = {}
+            out_dirs = set()
             for sp in specs:
-                k = (sp['pdf'], int(sp.get('page', 1)), int(sp.get('dpi', dpi)))
-                grouped.setdefault(k, []).append(sp)
+                pdf_p = sp.get('pdf') or sp.get('file') or sp.get('input') or top_pdf
+                if not pdf_p:
+                    sys.exit(f"ERROR: Crop entry in {spec_json_arg} is missing 'pdf': {sp}")
+                pg_i = int(sp.get('page', 1))
+                r_dpi = int(sp.get('dpi', top_dpi))
+                grouped.setdefault((pdf_p, pg_i, r_dpi), []).append(sp)
             for (pdf_p, pg_i, r_dpi), items in grouped.items():
                 sizes = get_pdf_page_sizes_pt(pdf_p)
                 w_pt, h_pt = sizes[pg_i - 1]
                 im = render_page_to_pil(pdf_p, pg_i, r_dpi)
                 for sp in items:
-                    bx = sp['box']
-                    u = sp.get('units', units)
-                    rf = float(sp.get('ref_dpi', ref_dpi))
-                    sp_pad = int(sp.get('pad', pad_px))
-                    _perform_single_crop(im, w_pt, h_pt, float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3]), r_dpi, u, rf, sp['out'], pg_i, explicit_units=('units' in sp or explicit_units), pad_px=sp_pad)
+                    bx = sp.get('box') or sp.get('bbox') or sp.get('coords') or sp.get('rect')
+                    if not bx and all(k in sp for k in ('x0', 'y0', 'x1', 'y1')):
+                        bx = [sp['x0'], sp['y0'], sp['x1'], sp['y1']]
+                    if not bx or len(bx) != 4:
+                        sys.exit(f"ERROR: Crop entry in {spec_json_arg} is missing 4-element 'box': {sp}")
+                    out_p = sp.get('out') or sp.get('output') or sp.get('file_out') or sp.get('filename') or sp.get('path')
+                    if not out_p:
+                        sys.exit(f"ERROR: Crop entry in {spec_json_arg} is missing 'out': {sp}")
+                    if top_out_dir and not os.path.isabs(out_p) and os.path.dirname(out_p) == '':
+                        out_p = os.path.join(top_out_dir, out_p)
+                    u = sp.get('units', top_units)
+                    rf = float(sp.get('ref_dpi', top_ref_dpi))
+                    sp_pad = float(sp.get('pad', top_pad))
+                    _perform_single_crop(
+                        im, w_pt, h_pt,
+                        float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3]),
+                        r_dpi, u, rf, out_p, pg_i,
+                        explicit_units=('units' in sp or top_explicit_units),
+                        pad_px=sp_pad,
+                    )
+                    out_dirs.add(os.path.dirname(os.path.abspath(out_p)))
+            for od in sorted(out_dirs):
+                _build_contact_sheet(od)
             return
         # CLI forms supported:
         # 1) Single-page: render_figs.py batch-crop FILE.pdf PAGE X0,Y0,X1,Y1:OUT1.jpg [X0,Y0,X1,Y1:OUT2.jpg ...]
@@ -1825,6 +2195,7 @@ def main():
 
         # Group specs by page so each page is rendered at most once
         by_page_specs = {}
+        out_dirs = set()
         skip_next = False
         for a in sys.argv[start_idx:]:
             if skip_next:
@@ -1854,35 +2225,21 @@ def main():
             im = render_page_to_pil(pdf, pg_i, dpi)
             for x0, y0, x1, y1, out_p in items:
                 _perform_single_crop(im, w_pt, h_pt, x0, y0, x1, y1, dpi, units, ref_dpi, out_p, pg_i, explicit_units=explicit_units, pad_px=pad_px)
+                out_dirs.add(os.path.dirname(os.path.abspath(out_p)))
+        for od in sorted(out_dirs):
+            _build_contact_sheet(od)
         return
 
     if cmd == 'contact-sheet':
-        Image, ImageDraw, _, _ = _ensure_pil()
         crops_dir = sys.argv[2]
         out = opt('--out', os.path.join(crops_dir, 'contact_sheet.png'))
         cols = int(opt('--cols', 3))
-        files = sorted(
-            f for f in os.listdir(crops_dir)
-            if f.lower().endswith(('.png', '.jpg', '.jpeg')) and not f.startswith('contact_sheet')
-        )
-        if not files:
+        if not os.path.isdir(crops_dir) or not any(
+            f.lower().endswith(('.png', '.jpg', '.jpeg')) and not f.startswith('contact_sheet')
+            for f in os.listdir(crops_dir)
+        ):
             sys.exit(f"No images found in {crops_dir}")
-        cell_w, cell_h = 480, 360
-        rows = (len(files) + cols - 1) // cols
-        sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (242, 244, 247))
-        draw = ImageDraw.Draw(sheet)
-        for idx, fname in enumerate(files):
-            r, c = divmod(idx, cols)
-            im = _open_image_white_bg(os.path.join(crops_dir, fname))
-            orig_w, orig_h = im.size
-            im.thumbnail((cell_w - 24, cell_h - 42))
-            x = c * cell_w + 12
-            y = r * cell_h + 30
-            sheet.paste(im, (x, y))
-            draw.rectangle([x - 1, y - 1, x + im.width + 1, y + im.height + 1], outline=(200, 30, 30), width=2)
-            draw.text((c * cell_w + 12, r * cell_h + 8), f"{fname} ({orig_w}x{orig_h})", fill=(15, 23, 42))
-        sheet.save(out)
-        print(f"Saved contact sheet with {len(files)} crops to {out} ({sheet.width}x{sheet.height} px)")
+        _build_contact_sheet(crops_dir, out=out, cols=cols)
         return
 
     if cmd == 'compare':

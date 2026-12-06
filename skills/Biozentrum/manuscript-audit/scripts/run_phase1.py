@@ -30,6 +30,7 @@ Usage:
 import os
 import re
 import sys
+import json
 import time
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -116,9 +117,21 @@ def main():
     ]
 
     docx_files = [p for p in all_files if p.lower().endswith(".docx")]
-    pdf_files = [p for p in all_files if p.lower().endswith(".pdf")]
+    docx_stems_clean = {
+        re.sub(r"[^a-z0-9]", "", os.path.splitext(os.path.basename(p))[0].lower())
+        for p in docx_files
+    }
+    raw_pdf_files = [p for p in all_files if p.lower().endswith(".pdf")]
+    pdf_files = []
+    skipped_pdf_twins = []
+    for p in raw_pdf_files:
+        p_stem_clean = re.sub(r"[^a-z0-9]", "", os.path.splitext(os.path.basename(p))[0].lower())
+        if p_stem_clean in docx_stems_clean:
+            skipped_pdf_twins.append(os.path.basename(p))
+        else:
+            pdf_files.append(p)
     xlsx_files = [p for p in all_files if p.lower().endswith(".xlsx")]
-    img_files = [p for p in all_files if os.path.splitext(p)[1].lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff")]
+    img_files = [p for p in all_files if os.path.splitext(p)[1].lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")]
     vid_or_zip = [
         p for p in all_files
         if os.path.splitext(p)[1].lower() in (".mp4", ".mov", ".avi", ".mkv", ".webm")
@@ -138,6 +151,8 @@ def main():
     if supp_docxs:
         print(f"  Companion DOCXs : {', '.join(os.path.basename(p) for p in supp_docxs)}")
     print(f"  PDFs ({len(pdf_files)})       : {', '.join(os.path.basename(p) for p in pdf_files) or 'none'}")
+    if skipped_pdf_twins:
+        print(f"  Skipped PDF twin(s) of DOCX: {', '.join(skipped_pdf_twins)}")
     print(f"  Excel (.xlsx)   : {len(xlsx_files)} file(s)")
     print(f"  Images / Videos : {len(img_files)} image(s), {len(vid_or_zip)} video/zip file(s)")
 
@@ -155,6 +170,7 @@ def main():
     )
     with open(ms_txt, "w", encoding="utf-8") as f:
         f.write(p_ms.stdout)
+    ms_text_content = p_ms.stdout or ""
 
     reb_txt = None
     if reb_docx:
@@ -177,6 +193,7 @@ def main():
             f.write(p_cov.stdout)
 
     supp_txts = []
+    docx_supp_txts = []
     supp_csls = {}
     for idx_s, s_docx in enumerate(supp_docxs, 1):
         stem_s = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(s_docx))[0])
@@ -191,13 +208,22 @@ def main():
         with open(st_path, "w", encoding="utf-8") as f:
             f.write(p_s.stdout)
         supp_txts.append(st_path)
+        docx_supp_txts.append(st_path)
         if os.path.isfile(scsl_path):
             supp_csls[st_path] = scsl_path
 
     # Also extract indexed text from any PDF-formatted Supplementary Information (e.g., Supplementary_Information.pdf)
-    # when it contains prose, supplementary legends, tables, or supplementary references
+    # ONLY when it contains prose/tables/methods or supplementary legends NOT already present in manuscript_indexed.txt.
+    # Never pass PDF-derived supp_pdf_*_indexed.txt into render_figs.py page-text --extra-txt (prevents PDF self-comparison).
     render_figs_py = os.path.join(SCRIPT_DIR, "render_figs.py")
     supp_docx_stems = {re.sub(r"[^a-z0-9]", "", os.path.splitext(os.path.basename(p))[0].lower()) for p in supp_docxs}
+    ms_has_supp_legends = bool(
+        re.search(
+            r"^\s*\[P\d+\]\s*(?:\*\*)?(?:Supplementary|Supplemental|Supp\.?|Expanded\s+View|Extended\s+Data)\s+(?:Figure|Fig\.?)\s+(?:EV|ED|S)?1\b",
+            ms_text_content,
+            re.I | re.M,
+        )
+    )
     for idx_sp, sp_pdf in enumerate(pdf_files, 1):
         bn_low = os.path.basename(sp_pdf).lower()
         if any(k in bn_low for k in ("reporting-summary", "reporting_summary", "checklist")):
@@ -206,9 +232,11 @@ def main():
             pdf_stem_clean = re.sub(r"[^a-z0-9]", "", os.path.splitext(bn_low)[0])
             if pdf_stem_clean in supp_docx_stems:
                 continue
+            if any(k in bn_low for k in ("figure", "figs", "fig_")) and ms_has_supp_legends:
+                continue
             stem_sp = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(sp_pdf))[0])
             sp_txt_path = os.path.join(out_dir, f"supp_pdf_{idx_sp}_{stem_sp}_indexed.txt")
-            p_sp = subprocess.run(
+            subprocess.run(
                 [sys.executable, render_figs_py, "pdf-to-indexed-txt", sp_pdf, "--out", sp_txt_path],
                 capture_output=True,
                 text=True,
@@ -216,11 +244,13 @@ def main():
             )
             if os.path.isfile(sp_txt_path):
                 sp_content = open(sp_txt_path, encoding="utf-8", errors="replace").read()
-                if len(sp_content.split()) >= 80 and re.search(
-                    r"\b(?:Supplementary\s+(?:Figure|Fig\.?|Table|Methods?|Note|Text|References?)|Figure\s+S\d+|Table\s+S\d+)\b",
-                    sp_content,
-                    re.I,
-                ):
+                has_prose_or_tables = bool(
+                    re.search(r"\b(?:Supplementary\s+(?:Table|Methods?|Note|Text|References?|Discussion)|Table\s+S\d+)\b", sp_content, re.I)
+                )
+                has_fig_legends = bool(
+                    re.search(r"\b(?:Supplementary\s+(?:Figure|Fig\.?)|Figure\s+S\d+)\b", sp_content, re.I)
+                )
+                if len(sp_content.split()) >= 80 and (has_prose_or_tables or (has_fig_legends and not ms_has_supp_legends)):
                     supp_txts.append(sp_txt_path)
                 else:
                     try:
@@ -228,13 +258,25 @@ def main():
                     except OSError:
                         pass
 
-    # Step 2: Run docx_formatting first (<0.2s) so consistency_audit can consume its line-drift report
+    # Step 2: Run docx_formatting first (<0.2s) on main_docx AND companion .docx files so consistency_audit can consume its line-drift report
     fmt_log = os.path.join(out_dir, "01_docx_formatting.log")
     _, fmt_rc, fmt_out, fmt_dt = _run_cmd(
         "docx_formatting",
         [sys.executable, docx2txt_py, main_docx, "--audit-format"],
-        fmt_log,
+        None,
     )
+    companion_docxs_for_fmt = [p for p in ([reb_docx, cov_docx] + supp_docxs) if p]
+    for c_docx in companion_docxs_for_fmt:
+        _, c_rc, c_out, c_dt = _run_cmd(
+            f"docx_formatting_{os.path.basename(c_docx)}",
+            [sys.executable, docx2txt_py, c_docx, "--audit-format"],
+            None,
+        )
+        fmt_dt += c_dt
+        if c_out.strip():
+            fmt_out += f"\n\n=== COMPANION DOCX FORMAT AUDIT: {os.path.basename(c_docx)} ===\n" + c_out.strip() + "\n"
+    with open(fmt_log, "w", encoding="utf-8") as f:
+        f.write(fmt_out)
 
     # Launch parallel Phase 1 audit tasks
     tasks = []
@@ -243,7 +285,17 @@ def main():
         [sys.executable, os.path.join(SCRIPT_DIR, "ref_audit.py"), ms_txt, "--docx", main_docx],
         os.path.join(out_dir, "02_ref_audit.log"),
     ))
-    deep_ref_cmd = [sys.executable, os.path.join(SCRIPT_DIR, "deep_ref_audit.py"), ms_txt, "--auto", "--docx", main_docx]
+    main_digest_path = os.path.join(out_dir, "citation_verification_digest.txt")
+    deep_ref_cmd = [
+        sys.executable,
+        os.path.join(SCRIPT_DIR, "deep_ref_audit.py"),
+        ms_txt,
+        "--auto",
+        "--docx",
+        main_docx,
+        "--digest-out",
+        main_digest_path,
+    ]
     if os.path.isfile(csl_json):
         deep_ref_cmd.extend(["--csl", csl_json])
     if offline:
@@ -254,7 +306,7 @@ def main():
         os.path.join(out_dir, "03_deep_ref_audit.log"),
     ))
 
-    # Also run ref_audit and deep_ref_audit on any companion .docx that has its own References section
+    # Also run ref_audit and deep_ref_audit on any companion .docx that has its own References section (writing to a separate digest file!)
     for idx_s, st_path in enumerate(supp_txts, 1):
         st_content = open(st_path, encoding="utf-8", errors="replace").read()
         if re.search(r"^\s*\[P\d+\]\s*(?:\*\*)?(?:Supplementary\s+|Supplemental\s+)?References\b", st_content, re.I | re.M):
@@ -263,7 +315,15 @@ def main():
                 [sys.executable, os.path.join(SCRIPT_DIR, "ref_audit.py"), st_path],
                 os.path.join(out_dir, f"02b_supp_{idx_s}_ref_audit.log"),
             ))
-            s_deep_cmd = [sys.executable, os.path.join(SCRIPT_DIR, "deep_ref_audit.py"), st_path, "--auto"]
+            supp_digest_path = os.path.join(out_dir, f"supp_{idx_s}_citation_digest.txt")
+            s_deep_cmd = [
+                sys.executable,
+                os.path.join(SCRIPT_DIR, "deep_ref_audit.py"),
+                st_path,
+                "--auto",
+                "--digest-out",
+                supp_digest_path,
+            ]
             if st_path in supp_csls:
                 s_deep_cmd.extend(["--csl", supp_csls[st_path]])
             if offline:
@@ -283,6 +343,7 @@ def main():
     ))
 
     cons_cmd = [sys.executable, os.path.join(SCRIPT_DIR, "consistency_audit.py"), ms_txt] + supp_txts
+    cons_cmd.extend(["--docx", main_docx])
     if reb_txt:
         cons_cmd.extend(["--rebuttal", reb_txt])
     if cov_txt:
@@ -313,21 +374,51 @@ def main():
             subprocess.run([sys.executable, render_figs_py, "wrap-images"] + img_files + [wrapped_pdf, "--dpi", str(dpi)], capture_output=True)
             if os.path.isfile(wrapped_pdf):
                 fig_pdfs.append(wrapped_pdf)
+                map_lines = ["=== WRAPPED FIGURES PAGE MAP (STANDALONE IMAGES) ==="]
+                for p_idx, im_p in enumerate(img_files, 1):
+                    map_lines.append(f"  Page {p_idx} <- {os.path.basename(im_p)}")
+                with open(os.path.join(out_dir, "figure_page_map.txt"), "w", encoding="utf-8") as mf:
+                    mf.write("\n".join(map_lines) + "\n")
         elif os.path.isdir(ms_media_dir):
             emb_imgs = [
                 os.path.join(ms_media_dir, fn)
                 for fn in sorted(os.listdir(ms_media_dir), key=_natural_sort_key)
-                if os.path.splitext(fn)[1].lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff")
+                if os.path.splitext(fn)[1].lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
             ]
             if emb_imgs:
                 wrapped_pdf = os.path.join(out_dir, "Wrapped_Figures.pdf")
                 subprocess.run([sys.executable, render_figs_py, "wrap-images", ms_media_dir, wrapped_pdf, "--dpi", str(dpi)], capture_output=True)
                 if os.path.isfile(wrapped_pdf):
                     fig_pdfs.append(wrapped_pdf)
+                    ms_lines = ms_text_content.splitlines()
+                    img_to_caption = {}
+                    for l_idx, ln in enumerate(ms_lines):
+                        for m_im in re.finditer(r"\[IMAGE:\s*([^\]]+)\]", ln):
+                            im_name = m_im.group(1).strip()
+                            cap_match = None
+                            for k_off in (0, 1, -1, 2, -2, 3):
+                                k_ln = l_idx + k_off
+                                if 0 <= k_ln < len(ms_lines):
+                                    m_cap = re.search(
+                                        r"(\[(?:P\d+|T\d+[^\]]*)\])\s*(?:\*\*)?((?:(?:Supplementary|Supplemental|Supp\.?|Expanded\s+View|Extended\s+Data)\s+)?(?:Figure|Fig\.?|Scheme)\s+(?:EV|ED|S)?\d+[^\n]{0,95})",
+                                        ms_lines[k_ln],
+                                        re.I,
+                                    )
+                                    if m_cap:
+                                        cap_match = f"{m_cap.group(1)} {m_cap.group(2).strip()}"
+                                        break
+                            img_to_caption[im_name] = cap_match or f"(near line {l_idx + 1})"
+                    map_lines = ["=== WRAPPED FIGURES PAGE MAP (EMBEDDED DOCX MEDIA) ==="]
+                    for p_idx, im_p in enumerate(emb_imgs, 1):
+                        bn_im = os.path.basename(im_p)
+                        cap_info = img_to_caption.get(bn_im, "(unmapped embedded media)")
+                        map_lines.append(f"  Page {p_idx} <- {bn_im} <- {cap_info}")
+                    with open(os.path.join(out_dir, "figure_page_map.txt"), "w", encoding="utf-8") as mf:
+                        mf.write("\n".join(map_lines) + "\n")
 
     for idx_fp, fp in enumerate(fig_pdfs, 1):
         pt_cmd = [sys.executable, render_figs_py, "page-text", fp, "--compare-text", ms_txt]
-        for st in supp_txts:
+        for st in docx_supp_txts:
             pt_cmd.extend(["--extra-txt", st])
         tasks.append((
             f"pdf_page_text_{idx_fp}_{os.path.basename(fp)}",
@@ -364,7 +455,6 @@ def main():
     high_priority_lines = []
 
     # Check Case 3D: manuscript cites Figure 1..N or defines Figure legends, but 0 figure PDFs or images exist
-    ms_text_content = open(ms_txt, encoding="utf-8", errors="replace").read() if os.path.isfile(ms_txt) else ""
     if not fig_pdfs and re.search(r"\b(?:Figure|Fig\.)\s*1\b", ms_text_content, re.I):
         pkg_msg = (
             "!! [PACKAGE COMPLETENESS GAP — CASE 3D: NO FIGURE ARTWORK FILES FOUND] "
@@ -374,28 +464,186 @@ def main():
         )
         high_priority_lines.append(("package_check", pkg_msg))
 
+    # Build Analyzer Health & Self-Check status
+    all_task_Order = [("docx_formatting", None, fmt_log)] + tasks
+    failed_analyzers = []
+    health_lines = ["== ANALYZER HEALTH & SELF-CHECK =="]
+    for lbl, _, _ in all_task_Order:
+        rc, out, dt = (fmt_rc, fmt_out, fmt_dt) if lbl == "docx_formatting" else results.get(lbl, (-1, "", 0.0))
+        status_str = "PASS" if rc == 0 else f"FAIL (rc={rc})"
+        health_lines.append(f"  - {lbl:<36s}: {status_str} ({dt:.2f}s)")
+        if rc != 0:
+            failed_analyzers.append((lbl, rc))
+            high_priority_lines.insert(
+                0,
+                (lbl, f"!! [ANALYZER CRASH / NON-ZERO EXIT rc={rc}] Task '{lbl}' exited with rc={rc}; inspect log for traceback!"),
+            )
+    if not failed_analyzers:
+        health_lines.append("  All Phase 1 analyzers exited cleanly (rc=0).")
+
+    # Build explicit EXPECTED DELIVERABLES MANIFEST so the auditor knows every required output upfront
+    deliv_lines = ["== EXPECTED DELIVERABLES MANIFEST =="]
+    deliv_lines.append("  1. Unified HTML Audit Report (*_Audit_Report.html) via `build_html_report.py`")
+    all_src_docx_stems = set()
+    for d_path in [main_docx, reb_docx, cov_docx] + supp_docxs:
+        if d_path and os.path.isfile(d_path):
+            stem_d = os.path.splitext(os.path.basename(d_path))[0]
+            all_src_docx_stems.add(stem_d.lower())
+            deliv_lines.append(f"  2. Annotated DOCX: `{stem_d}_AUDITED.docx` (from `{os.path.basename(d_path)}` via `annotate_docx.py`)")
+    for p_path in pdf_files:
+        bn_p = os.path.basename(p_path)
+        stem_p = os.path.splitext(bn_p)[0]
+        low_p = bn_p.lower()
+        if any(k in low_p for k in ("reporting-summary", "reporting_summary", "checklist", "wrapped_figures", "guideline", "certificate")):
+            deliv_lines.append(f"  - [SKIP PDF ANNOTATION]: `{bn_p}` (XFA form / reporting checklist — audit in HTML report only)")
+        elif stem_p.lower() in all_src_docx_stems:
+            deliv_lines.append(f"  - [SKIP PDF ANNOTATION]: `{bn_p}` (same-stem PDF twin of `{stem_p}.docx` — annotate `.docx` instead; only annotate `.pdf` if it has unique figure artwork)")
+        else:
+            deliv_lines.append(f"  3. Annotated PDF : `{stem_p}_AUDITED.pdf` (from `{bn_p}` via `annotate_pdf.py`)")
+
     seen_flags = set()
+    must_review_items = []
     with open(summary_path, "w", encoding="utf-8") as sf:
         sf.write(f"=== CONSOLIDATED PHASE 1 TRIAGE SUMMARY ({inp_dir}, completed in {total_dt:.2f}s) ===\n\n")
+        sf.write("\n".join(health_lines) + "\n\n")
+        sf.write("\n".join(deliv_lines) + "\n\n")
+        if os.path.isfile(os.path.join(out_dir, "figure_page_map.txt")):
+            sf.write(open(os.path.join(out_dir, "figure_page_map.txt"), encoding="utf-8").read().strip() + "\n\n")
         if high_priority_lines:
             for lbl, hln in high_priority_lines:
                 sf.write(f"[{lbl}] {hln}\n\n")
-        for lbl, _, _ in [("docx_formatting", None, fmt_log)] + tasks:
+        for lbl, _, _ in all_task_Order:
             rc, out, dt = (fmt_rc, fmt_out, fmt_dt) if lbl == "docx_formatting" else results.get(lbl, (-1, "", 0.0))
             sf.write(f"\n{'=' * 78}\n## TASK: {lbl} (rc={rc}, {dt:.2f}s)\n{'=' * 78}\n")
             sf.write(out.strip() + "\n")
             for ln in out.splitlines():
                 s_ln = ln.strip()
-                if ("!!" in s_ln or "[FAIL]" in s_ln or "[WARN]" in s_ln or "[CONFLICT]" in s_ln) and s_ln not in seen_flags:
+                if s_ln.startswith(("NOTE:", "Note:", "TIP:", "Tip:", "#", "===")):
+                    continue
+                if s_ln.startswith(("!!", "[FAIL]", "[WARN]", "[CONFLICT]", "\u26a0\ufe0f", "? [UNCITED")) and s_ln not in seen_flags:
                     seen_flags.add(s_ln)
                     high_priority_lines.append((lbl, s_ln))
+                    s_low = s_ln.lower()
+                    # Populate must_review_checklist.json with high-confidence deterministic alerts
+                    if any(
+                        kw in s_low
+                        for kw in (
+                            "uncited figure:",
+                            "uncited panel:",
+                            "uncited table:",
+                            "uncited video:",
+                            "cited out of numerical order",
+                            "out-of-order panel",
+                            "panels cited out of alphabetical order",
+                            "has no figure legend",
+                            "only defines panels",
+                            "defines no panel letters",
+                            "multi-panel figure without panel letters",
+                            "orphan methods",
+                            "figure-to-table pairing mismatch",
+                            "figure-to-table pairing asymmetry",
+                            "legend-to-table condition mismatch",
+                            "dangling box",
+                            "doi conflict",
+                            "retracted",
+                            "truncated / missing",
+                            "truncated / bare author",
+                            "truncated volume-only reference",
+                            "incomplete reference",
+                            "missing article title",
+                            "missing journal",
+                            "missing page numbers",
+                            "missing 4-digit publication year",
+                            "all-caps title",
+                            "capitalized species epithet",
+                            "year mismatch",
+                            "directional / polarity conflict",
+                            "experimental context",
+                            "numbered paralog",
+                            "suspected swapped citations",
+                            "xfa contradiction",
+                            "xfa field misplacement",
+                            "rebuttal",
+                            "unclosed",
+                            "surplus",
+                            "power-of-10",
+                            "optical resolution",
+                            "equation variable",
+                            "threshold precision drift",
+                            "hybrid / misnamed",
+                            "pdf-vs-docx id mismatch",
+                            "suspected in-figure typo",
+                            "suspected in-figure phrase typo",
+                            "figure-vs-legend reporter mismatch",
+                            "figure-vs-legend metric/stat mismatch",
+                            "construct reporter mismatch",
+                            "table-to-legend genotype mismatch",
+                            "high-confidence source-data mismatch",
+                            "uneven or legend-mismatched replicate",
+                            "font encoding / symbol corruption",
+                            "unicode symbol mix",
+                            "non-standard greek symbol",
+                            "latin-for-greek symbol",
+                            "greek/latin symbol mix",
+                            "dilution / concentration arithmetic mismatch",
+                            "editorial placeholder",
+                            "probable copy-pasted figure legend",
+                            "merged-cell concatenation",
+                        )
+                    ):
+                        ptags = re.findall(r"\[(?:P\d+(?:\.\d+)?|T\d+[^\]]*|Table\s*\d+[^\]]*|Row\s*\d+)\]", s_ln)
+                        figs = re.findall(r"\b(?:Supplementary\s+|Expanded\s+View\s+|Extended\s+Data\s+)?(?:Figure|Fig\.?|Table|Video|Movie|Box)\s+(?:EV|ED|S)?\d+[A-Za-z]?\b", s_ln, re.I)
+                        refs = re.findall(r"\bRef(?:erence)?\s*#?\[?\d+\]?", s_ln, re.I)
+                        all_anchors = sorted(set(ptags + figs + refs))
+                        first_para = next((p.strip("[]") for p in ptags if p.startswith("[P") or p.startswith("[T")), "")
 
-    print(f"\n=== PHASE 1 COMPLETED IN {total_dt:.2f}s — {len(high_priority_lines)} HIGH-PRIORITY FLAG(S) ===")
+                        # Group repetitive systemic items (e.g. uncited panels of same figure, or >1 truncated/missing-page refs)
+                        group_key = None
+                        if "uncited panel:" in s_low and figs:
+                            base_fig = re.sub(r"[A-Za-z]$", "", figs[0])
+                            group_key = f"{lbl}::uncited_panel::{base_fig.lower()}"
+                        elif lbl.startswith("ref_audit") and any(k in s_low for k in ("truncated", "missing page", "incomplete reference", "missing article title", "missing 4-digit", "capitalized species epithet", "all-caps title")):
+                            for k in ("truncated", "missing page", "incomplete reference", "missing article title", "missing 4-digit", "capitalized species epithet", "all-caps title"):
+                                if k in s_low:
+                                    group_key = f"{lbl}::{k}"
+                                    break
+
+                        if group_key:
+                            existing = next((it for it in must_review_items if it.get("_group_key") == group_key), None)
+                            if existing is not None:
+                                existing["anchors"] = sorted(set(existing["anchors"] + all_anchors))
+                                existing["count"] = existing.get("count", 1) + 1
+                                if len(existing["summary"]) < 320:
+                                    existing["summary"] += f" ; {s_ln[:100]}"
+                                    existing["alert"] = existing["summary"]
+                                continue
+
+                        must_review_items.append({
+                            "id": f"MR-{len(must_review_items) + 1:03d}",
+                            "source": lbl,
+                            "summary": s_ln[:240],
+                            "alert": s_ln[:240],
+                            "para": first_para,
+                            "anchors": all_anchors,
+                            "count": 1,
+                            "_group_key": group_key,
+                        })
+
+    for it in must_review_items:
+        it.pop("_group_key", None)
+
+    mr_path = os.path.join(out_dir, "must_review_checklist.json")
+    with open(mr_path, "w", encoding="utf-8") as mf:
+        json.dump(must_review_items, mf, indent=2, ensure_ascii=False)
+
+    print("\n" + "\n".join(health_lines))
+    print(f"\n=== PHASE 1 COMPLETED IN {total_dt:.2f}s — {len(high_priority_lines)} HIGH-PRIORITY FLAG(S), {len(must_review_items)} MUST-REVIEW ITEM(S) ===")
     for lbl, hln in high_priority_lines[:80]:
         print(f"  [{lbl}] {hln}")
     if len(high_priority_lines) > 80:
         print(f"  ... (+{len(high_priority_lines) - 80} more flag(s) in {summary_path})")
     print(f"\nFull consolidated triage log saved to: {summary_path}")
+    print(f"Must-review deterministic checklist saved to: {mr_path}")
 
 
 if __name__ == "__main__":

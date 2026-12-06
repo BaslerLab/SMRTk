@@ -3,12 +3,18 @@ sessions/
 my_host_input/
 logs/
 custom_packages/
+scratch_audit/
 *.log
 *.tmp
 *.bak
 *.db
 *.sqlite
+*.lock
+!pixi.lock
 proxy.log
+.smrtk_session_id
+smrtk_brain_log.txt
+smrtk_summary.json
 
 # Python Environment & Cache
 __pycache__/
