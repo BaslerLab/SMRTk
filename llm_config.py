@@ -15,11 +15,15 @@ Profiles can be addressed from:
 # --- ROLE ASSIGNMENTS ---
 # Quick Profile Index Reference (see LLM_PROFILES below):
 #   [0] Default Model (WSL2 Host)    | [1] Default Model (Podman Container)
-#   [2] Qwen 4 35B vLLM (Host)     | [3] Qwen 4 35B vLLM (Container)
+#   [2] Qwen 4 35B vLLM (Host)       | [3] Qwen 4 35B vLLM (Container)
 #   [4] Qwen 3.8 Flash Next (Host)   | [5] Qwen 3.8 Flash Next (Container)
-#   [6] Qwen 3.6 35B test (Container)
-#   [7] Gemini 3.8 Flash (Host)      | [8] Gemini 3.8 Flash (Container)
-#   [9] Laguna S 2.1 vLLM (Host)     | [10] Laguna S 2.1 vLLM (Container)
+#   [6] Gemini 3.8 Flash (Host)      | [7] Gemini 3.8 Flash (Container)
+#
+# Note: setup_wsl2.sh automatically sets these to 0 (Host) and 1 (Container).
+# If configuring manually, change 4/5 below to 0/1 (or your preferred indices).
+# The Brain runs on the host (use an even localhost profile), while Coder, Summarizer,
+# Adviser, Analyst, and Architect run inside Podman (use odd host.containers.internal profiles).
+# You can mix models per role (e.g., strong Brain/Adviser, fast Summarizer, vision Analyst).
 ACTIVE_BRAIN_PROFILE = 4
 ACTIVE_CODER_PROFILE = 5  # must be reachable from Podman container
 ACTIVE_SUMMARIZER_PROFILE = 5  # can be the same as coder, or a cheaper fast model
@@ -28,6 +32,8 @@ ACTIVE_ANALYST_PROFILE = 5  # point this to your vision model
 ACTIVE_ARCHITECT_PROFILE = 5
 
 # --- EMBEDDING CONFIGURATION ---
+# Optional local Ollama/vLLM endpoint (default port 64165). In cloud-only setups without
+# a local Ollama server, embeddings/vector-DB tools simply remain unused until configured.
 # Hardcoded to prevent dimension mismatch in the vector database.
 EMBEDDING_CONFIG = {
     "base_url": "http://host.containers.internal:64165/v1",  # Point to Ollama/vLLM
@@ -39,7 +45,7 @@ EMBEDDING_CONFIG = {
 
 # --- AUXILIARY LLM SANDBOX & ENDPOINT PRESETS ---
 # Default endpoint used by the Auxiliary LLM tool when 'endpoint' is omitted by the Brain.
-DEFAULT_AUXILIARY_ENDPOINT = "ollama"
+DEFAULT_AUXILIARY_ENDPOINT = "litellm_proxy"
 
 # Pre-configured zero-trust endpoints reachable from within the container.
 # Real cloud API keys live safely on the host proxy (LiteLLM) or local Ollama.
@@ -57,7 +63,8 @@ AUXILIARY_ENDPOINTS = {
 }
 
 # --- DECIDER (DECISION MODEL) CONFIGURATION ---
-# Dedicated endpoint for non-autoregressive decision models (e.g. clef-flash) via Ollama /v1/systemone
+# Optional dedicated local Ollama endpoint (default port 64165) for non-autoregressive
+# decision models (e.g. d3:4b / clef-flash) via /v1/systemone. Leave unused in cloud-only setups.
 DECIDER_CONFIG = {
     "name": "Decision 3.0 - 4B", #"Clef Flash 9B", #"Clef 27B"
     "base_url": "http://host.containers.internal:64165",  # Ollama base endpoint
@@ -204,35 +211,12 @@ LLM_PROFILES = [
             "seed": None,
         },
     },
-    # [6] Local Model - vLLM - from Podman - testing LLM settings like small context window
-    {
-        "name": "Qwen3.6 35B - vLLM",
-        "base_url": "http://host.containers.internal:4000/v1",
-        "api_key": "sk-sandbox-fake-key",
-        "model": "Qwen/Qwen3.6-35B-A3B-FP8",
-        "api_params": {
-            "temperature": 0.2,
-            "top_p": 0.2,
-            "presence_penalty": 0.0,
-            "frequency_penalty": 0.0,
-            "timeout": 180.0,
-            "max_tokens": 16384,
-            "extra_body": {
-                "top_k": 20,
-                "min_p": 0.0,
-                "repetition_penalty": 1.05,
-                "mm_processor_kwargs": {"fps": 1, "max_frames": 1200, "do_sample_frames": True},
-                "chat_template_kwargs": {"enable_thinking": True},
-            },
-            "seed": None,
-        },
-    },
-    # [7] OpenRouter - example of Gemini 3.8 Flash - from WSL2
+    # [6] OpenRouter - example of Gemini 3.8 Flash - from WSL2
     {
         "name": "Gemini 3.8 Flash",
         "base_url": "http://localhost:4000/v1",
         "api_key": "sk-sandbox-fake-key",
-        "model": "google/gemini-3.8-flash",
+        "model": "openrouter/google/gemini-3.8-flash",  # or "gemini/gemini-3.8-flash" for direct Google API
         "api_params": {
             "temperature": 1,
             "top_p": 0.95,
@@ -242,12 +226,12 @@ LLM_PROFILES = [
             "max_tokens": 16384,
         },
     },
-    # [8] OpenRouter - example of Gemini 3.8 Flash - from Podman
+    # [7] OpenRouter - example of Gemini 3.8 Flash - from Podman
     {
         "name": "Gemini 3.8 Flash",
         "base_url": "http://host.containers.internal:4000/v1",
         "api_key": "sk-sandbox-fake-key",
-        "model": "google/gemini-3.8-flash",
+        "model": "openrouter/google/gemini-3.8-flash",  # or "gemini/gemini-3.8-flash" for direct Google API
         "api_params": {
             "temperature": 1,
             "top_p": 0.95,
@@ -257,32 +241,38 @@ LLM_PROFILES = [
             "max_tokens": 16384,
         },
     },
-    # [9] Local Model - vLLM - from WSL2
-    {
-        "name": "Laguna S 2.1 - vLLM",
-        "base_url": "http://localhost:4000/v1",
-        "api_key": "sk-sandbox-fake-key",
-        "model": "poolside/Laguna-S-2.1-NVFP4",
-        "api_params": {
-            "temperature": 0.7,
-            "top_p": 0.95,
-            "timeout": 600.0,
-            "max_tokens": 65536,
-            "seed": None,
-        },
-    },
-    # [10] Local Model - vLLM - from Podman
-    {
-        "name": "Laguna S 2.1 - vLLM",
-        "base_url": "http://host.containers.internal:4000/v1",
-        "api_key": "sk-sandbox-fake-key",
-        "model": "poolside/Laguna-S-2.1-NVFP4",
-        "api_params": {
-            "temperature": 0.7,
-            "top_p": 0.95,
-            "timeout": 600.0,
-            "max_tokens": 65536,
-            "seed": None,
-        },
-    },
+    # --------------------------------------------------------------------------
+    # Additional commented templates (uncomment as pairs and update indices)
+    # --------------------------------------------------------------------------
+    # Template A: Direct OpenAI or Anthropic via LiteLLM proxy (no vLLM extra_body)
+    # {
+    #     "name": "OpenAI / Anthropic (Host)",
+    #     "base_url": "http://localhost:4000/v1",
+    #     "api_key": "sk-sandbox-fake-key",
+    #     "model": "openai/gpt-4o",  # or "openrouter/anthropic/claude-sonnet-4"
+    #     "api_params": {"temperature": 0.7, "timeout": 180.0, "max_tokens": 16384},
+    # },
+    # {
+    #     "name": "OpenAI / Anthropic (Container)",
+    #     "base_url": "http://host.containers.internal:4000/v1",
+    #     "api_key": "sk-sandbox-fake-key",
+    #     "model": "openai/gpt-4o",  # or "openrouter/anthropic/claude-sonnet-4"
+    #     "api_params": {"temperature": 0.7, "timeout": 180.0, "max_tokens": 16384},
+    # },
+    #
+    # Template B: Direct Local Ollama (bypassing LiteLLM; add 11434 to WHITELISTED_HOST_PORTS above)
+    # {
+    #     "name": "Local Ollama (Host)",
+    #     "base_url": "http://localhost:11434/v1",
+    #     "api_key": "ollama",
+    #     "model": "qwen2.5:latest",
+    #     "api_params": {"temperature": 0.7, "timeout": 300.0, "max_tokens": 8192},
+    # },
+    # {
+    #     "name": "Local Ollama (Container)",
+    #     "base_url": "http://host.containers.internal:11434/v1",
+    #     "api_key": "ollama",
+    #     "model": "qwen2.5:latest",
+    #     "api_params": {"temperature": 0.7, "timeout": 300.0, "max_tokens": 8192},
+    # },
 ]

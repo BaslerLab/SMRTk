@@ -43,7 +43,14 @@ Antigravity Main Agent
 
 ## Step 1: Create the `smrtk-agent` Wrapper Script
 
-Create `~/.local/bin/smrtk-agent` (typically `/home/agent/.local/bin/smrtk-agent`) and mark it executable:
+**Quick Install (Recommended):** Symlink the portable wrapper included in this repository directly into `~/.local/bin/`:
+
+```bash
+mkdir -p "$HOME/.local/bin"
+ln -sf "$(pwd)/bin/smrtk-agent" "$HOME/.local/bin/smrtk-agent"
+```
+
+Or create a custom copy at `~/.local/bin/smrtk-agent` (typically `/home/agent/.local/bin/smrtk-agent`) and mark it executable:
 
 ```bash
 mkdir -p "$HOME/.local/bin"

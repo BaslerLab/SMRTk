@@ -4,6 +4,39 @@ A zero-trust AI architecture utilizing a multi-agent system to dynamically creat
 
 Rather than relying on a static set of pre-programmed tools, this framework empowers an AI to write, compile, debug, and execute its own multi-language tools (Python, JavaScript, TypeScript, Rust, C++) on the fly using the Model Context Protocol (MCP). By separating the "Brain" (logical reasoning) from the "Coder" (code generation), the "Summarizer" (memory management), the "Adviser" (strategic correction), the "Analyst" (data/vision mining), the "Architect" (SOP codification), and the "Decider" (rapid reflex & snap rulings), the system acts as a persistent, self-expanding AI operating system capable of acting as an autonomous researcher—scraping the web, downloading massive datasets, testing hypotheses, training machine learning models, and rendering publication-ready reports while safely bridging massive LLMs with your local hardware.
 
+### Architecture at a Glance
+
+```text
+User / External Harness (Antigravity, OpenCode, Claude Code, Cursor, Codex, CLI)
+        │  interactive chat or headless bin/smrtk-agent
+        ▼
+Host Orchestrator (smrtk.py — "The Brain")
+  ├── Holds real API keys only on host (~/.smrtk_llm.env -> LiteLLM 127.0.0.1:4000)
+  ├── Optional host MCP bridges (e.g., ChimeraX firewall on 127.0.0.1:21050)
+  └── FastMCP over stdio ──────────────────────────────────────┐
+                                                               ▼
+                                          Rootless Podman Sandbox (sandbox-image)
+                                            ├── Non-root UID 1000, --cap-drop=ALL, read-only /app
+                                            ├── /app/host_input  (:ro)  <-> ./my_host_input
+                                            ├── /app/workspace   (:rw)  <-> ./sessions/Session_ID_*
+                                            └── Sub-agents: Coder, Analyst, Adviser, Summarizer,
+                                                Architect, Decider, Auxiliary + Polyglot Tools
+```
+
+> **Supported Platforms:** **Linux (`x86_64`)** and **Windows WSL2 (Ubuntu/Debian)**. **NVIDIA GPU is optional** — systems without a GPU run smoothly in CPU-only mode with cloud LLM providers (OpenRouter, OpenAI, Google Gemini). Native macOS Apple Silicon (`arm64`) is not yet supported (`pixi.toml` targets `linux-64`).
+
+### Table of Contents
+* [Core Concepts](#-core-concepts) (WSL2 Hardening, Multi-Agent Architecture, Polyglot Tools, Registries, Swarm & Background Jobs)
+* [Sandboxing & Workspace Structure (Podman)](#-sandboxing--workspace-structure-podman)
+* [Quick-Start: Automated Linux / WSL2 Setup](#-quick-start-automated-wsl2--environment-setup-recommended)
+* [Manual Step-by-Step Setup (Reference)](#-manual-step-by-step-setup-reference)
+* [How to Run & Manage Sessions](#-how-to-run--manage-sessions)
+* [Subagent Integration Guides (Any Harness, Antigravity, OpenCode)](#-subagent-integration-guides-antigravity--opencode)
+* [Automated Testing & Benchmark Suite (`run_tests.sh`)](#-automated-testing--benchmark-suite-run_testssh)
+* [Monitoring & Logs](#-monitoring--logs)
+* [Troubleshooting & FAQ](#-troubleshooting--faq)
+* [Development History, Security & License](#-development-history-security--license)
+
 ---
 
 ## 🧠 Core Concepts
@@ -247,7 +280,7 @@ While standard tasks run synchronously, the Overseer can launch long-running bas
 
 ## ⚡ Quick-Start: Automated WSL2 & Environment Setup (Recommended)
 
-To avoid manually running dozens of terminal commands and editing system files, use the included automated setup script [`setup_wsl2.sh`](./setup_wsl2.sh). It provisions any Debian/Ubuntu-based WSL2 environment from start to finish:
+To avoid manually running dozens of terminal commands and editing system files, use the included automated setup script [`setup_wsl2.sh`](./setup_wsl2.sh). It provisions any Debian/Ubuntu-based **WSL2 or native Linux** environment from start to finish (WSL2 `/etc/wsl.conf` hardening is automatically applied only when WSL2 is detected):
 
 1. **System Provisioning (Phase 1 / Root):** Installs system dependencies (`podman`, `catatonit`, `passt`, `slirp4netns`, `uidmap`, `git`, `jq`, `build-essential`), probes for NVIDIA GPU and configures CDI device passthrough (gracefully falls back to pure CPU mode on machines without a GPU), automates rootless `/etc/subuid` and `/etc/subgid` allocations for the execution user (defaulting to the dedicated isolated `agent` user), enables `loginctl` user lingering, and configures user isolation.
 2. **User-Space Provisioning (Phase 2):** Installs Pixi (`~/.pixi/bin`), installs workspace dependencies via `pixi install`, interactively prompts for your primary LLM endpoint with provider presets (OpenRouter recommended for CPU machines, OpenAI, Google Gemini, local Ollama with automatic base URL normalization, or custom), generates LiteLLM proxy configuration (`~/litellm_proxy/config.yaml`), persists credentials cleanly in `0600` `~/.smrtk_llm.env` sourced via `~/.bashrc` (preserving real API keys across unattended re-runs), updates [`llm_config.py`](./llm_config.py), auto-starts the LiteLLM proxy on port 4000, builds the rootless `sandbox-image` Podman container, and runs an automated sandbox verification self-test.
@@ -276,8 +309,8 @@ Open your WSL2 terminal and run:
 
 ```bash
 # Clone the repository and enter the directory
-git clone <repo-url> ai_workspace
-cd ai_workspace
+git clone https://github.com/BaslerLab/SMRTk.git
+cd SMRTk
 
 # Ensure script is executable
 chmod +x setup_wsl2.sh
@@ -296,6 +329,14 @@ sudo bash setup_wsl2.sh --user $(whoami)
 * `./setup_wsl2.sh --user-only`: Runs only Phase 2 user-space setup as current user (Pixi, dependencies, LiteLLM wizard, container build).
 * `./setup_wsl2.sh --build-image`: Rebuilds the rootless Podman sandbox container (`sandbox-image`).
 * `sudo ./setup_wsl2.sh -y`: Unattended installation accepting default air-gapped settings.
+
+### Verify Your Install
+Run these two quick checks after installation to confirm Podman, the `sandbox-image`, the LiteLLM proxy, and tool execution all work:
+
+```bash
+./setup_wsl2.sh --check
+pixi run python smrtk.py -x -v standard -p "Run python3 --version and report the active working directory."
+```
 
 ---
 
@@ -372,7 +413,7 @@ Example (includes option to remove unsupported flags):
           api_base: os.environ/DEFAULT_LLM_BASE_URL
           api_key: os.environ/DEFAULT_LLM_API_KEY
 
-      # [2] Remote Model - SciCORE / Custom HPC Cluster
+      # [2] Remote Model - Custom HPC / vLLM Cluster
       - model_name: Qwen3.8-Flash-Next-FP8
         litellm_params:
           model: openai/Qwen3.8-Flash-Next-FP8
@@ -408,19 +449,31 @@ Example (includes option to remove unsupported flags):
 >   - **OpenRouter Universal:** `openrouter/anthropic/claude-haiku-5.5` routes all other models via `OPENROUTER_API_KEY`.
 > * In `llm_config.py` (and framework CLI overrides), use only the clean model identifier matching LiteLLM's `model_name` (e.g. `"model": "qwen3.8"`), **without** the `openai/` prefix. The setup script handles this separation automatically.
 
-Run this in your standard WSL2 terminal:
+Store your upstream secrets in a restricted `0600` file (`~/.smrtk_llm.env`) instead of putting plaintext API keys directly in `~/.bashrc`:
 
-    nano ~/.bashrc
+    touch ~/.smrtk_llm.env
+    chmod 600 ~/.smrtk_llm.env
+    nano ~/.smrtk_llm.env
 
-Add your secret variables like this:
+Add your secret variables (note: LiteLLM expects Ollama's `DEFAULT_LLM_BASE_URL` **without** `/v1`):
 
-    export DEFAULT_LLM_BASE_URL="http://localhost:11434/v1"
-    export DEFAULT_LLM_API_KEY="local-key"
-    export LLM_PLATFORM_API_BASE="https://your-hpc-endpoint/v1"
-    export LLM_PLATFORM_API_KEY="sk-platform-secret-key"
-    export GEMINI_API_KEY="AIzaSy-your-gemini-key"
-    export OPENAI_API_KEY="sk-proj-your-openai-key"
-    export OPENROUTER_API_KEY="sk-or-v1-secret-key"
+    DEFAULT_LLM_BASE_URL="http://localhost:11434"
+    DEFAULT_LLM_API_KEY="local-key"
+    LLM_PLATFORM_API_BASE="https://your-hpc-endpoint/v1"
+    LLM_PLATFORM_API_KEY="sk-platform-secret-key"
+    GEMINI_API_KEY="AIzaSy-your-gemini-key"
+    OPENAI_API_KEY="sk-proj-your-openai-key"
+    OPENROUTER_API_KEY="sk-or-v1-secret-key"
+
+Then source `~/.smrtk_llm.env` from `~/.bashrc`:
+
+    if [ -f "$HOME/.smrtk_llm.env" ]; then
+        set -a
+        source "$HOME/.smrtk_llm.env"
+        set +a
+    fi
+
+> **Optional Local Services (`EMBEDDING_CONFIG` & `DECIDER_CONFIG`):** In [`llm_config.py`](./llm_config.py), `EMBEDDING_CONFIG` (`qwen3-embedding:8b-q8_0`) and `DECIDER_CONFIG` (`d3:4b`) default to an optional local/tunneled Ollama endpoint on port `64165`. If you run in cloud-only mode (OpenRouter/OpenAI/Gemini) without a local Ollama server, core SMRTk agents and tools work normally—only `batch_generate_embeddings`, vector search, and `fast_decision` require pointing those configs at a running server. `DEFAULT_AUXILIARY_ENDPOINT` defaults to `"litellm_proxy"`.
 
 Add this auto-start script to the bottom of the `.bashrc` file:
 
@@ -618,7 +671,18 @@ You can use `tmux` to launch a multi-agent swarm in a 2x2 split-pane dashboard. 
 
 ## 🤝 Subagent Integration Guides (Antigravity & OpenCode)
 
-SMRTk can also be run as a headless, persistent subagent inside external AI coding orchestrators such as **Google Antigravity** and **OpenCode**. Dedicated step-by-step setup guides with complete wrapper scripts, agent configurations, and generic usage examples are included in the repository root:
+SMRTk can also be run as a headless, persistent subagent inside external AI coding orchestrators such as **Google Antigravity**, **OpenCode**, **Claude Code**, **Cursor**, **Codex**, or any CLI/agentic harness. A portable wrapper script ([`bin/smrtk-agent`](./bin/smrtk-agent)) is included in the repository:
+
+```bash
+mkdir -p "$HOME/.local/bin"
+ln -sf "$(pwd)/bin/smrtk-agent" "$HOME/.local/bin/smrtk-agent"
+
+# Works from any harness shell tool or script:
+smrtk-agent ./research_task "Analyze data.csv in /app/host_input and save summary.html to outputs/"
+# Outputs, full trace (smrtk_brain_log.txt), and JSON receipt (smrtk_summary.json) sync back to ./research_task/
+```
+
+Dedicated step-by-step setup guides with agent definitions and examples are included in the repository root:
 
 * **[`Antigravity_SubAgent_Setup.md`](./Antigravity_SubAgent_Setup.md)** — Complete instructions and full code for registering SMRTk as an autonomous subagent in **Google Antigravity** (`~/.local/bin/smrtk-agent` + `~/.gemini/config/agents/smrtk.md`), including automatic LiteLLM proxy startup, persistent per-folder session resumption (`.smrtk_session_id`), custom input folder mounting (`-i <input_dir>`), and automatic syncing of deliverables (`outputs/`), full un-summarized brain logs (`smrtk_brain_log.txt`), and structured run summaries (`smrtk_summary.json`).
 * **[`OpenCode_SubAgent_Setup.md`](./OpenCode_SubAgent_Setup.md)** — Complete instructions and full code for registering SMRTk as an autonomous subagent inside **OpenCode** (`~/.local/bin/smrtk-agent`, `~/.config/opencode/agents/smrtk.md`, `~/.config/opencode/opencode.jsonc`, and optional `/smrtk` slash command), enabling OpenCode (`Build`/`Plan` agents or `@smrtk` mentions) to delegate scientific research, multi-language tool creation, and data analysis to SMRTk's rootless Podman sandbox.
@@ -717,6 +781,25 @@ In /app/workspace/logs/, find the session log describing the prior interaction..
 
 You can safely type `/exit` or `/quit` at any time to shut down the system and instantly destroy the temporary container.
 
+---
+
+## 🔧 Troubleshooting & FAQ
+
+* **No NVIDIA GPU on my machine?** That's completely fine. `setup_wsl2.sh` and `smrtk.py` automatically detect whether an NVIDIA CDI spec exists and run in CPU-only mode otherwise. Pair with OpenRouter, OpenAI, or Google Gemini for best performance.
+* **No local Ollama server on port `64165`?** Core agents (`Brain`, `Coder`, `Analyst`, `Adviser`, `Summarizer`, `Architect`, and `query_auxiliary_llm` via `litellm_proxy`) work without Ollama. Only `batch_generate_embeddings`, `search_text_to_embed`, and `fast_decision` require updating `EMBEDDING_CONFIG` / `DECIDER_CONFIG` in [`llm_config.py`](./llm_config.py) to a live server.
+* **Podman rootless / `subuid` / `systemd` errors on WSL2?** Confirm `[boot] systemd=true` is in `/etc/wsl.conf`, run `wsl --shutdown` from Windows PowerShell, reopen WSL2, and run `./setup_wsl2.sh --check` to pinpoint missing packages, `subuid`/`subgid` mappings, or `sandbox-image`.
+* **Do I need UCSF ChimeraX installed?** No. All external MCP servers (including `chimerax` and `mock`) are disabled by default and strictly optional.
+* **First run says `sandbox-image not found` or port `4000` unreachable?** Build the container with `./setup_wsl2.sh --build-image` (or `podman build -t sandbox-image .`) and ensure the LiteLLM proxy is running (`~/litellm_proxy`).
+
+---
+
+## 📚 Development History, Security & License
+
+* **Development History:** See [`SMRTk_development_history.md`](./SMRTk_development_history.md) (or open [`SMRTk_development_history.html`](./SMRTk_development_history.html)) for the full evolution from v1 through v49.0.
+* **Security Policy:** See [`SECURITY.md`](./SECURITY.md) for hard vs. soft security boundaries and private vulnerability reporting.
+* **License:** Released under the [MIT License](./LICENSE). Bundled third-party skills under `skills/Anthropic/` retain their original Apache License 2.0 attribution in [`skills/Anthropic/NOTICE.md`](./skills/Anthropic/NOTICE.md).
+
+---
 
 ### ⚠️ Disclaimer: Web Scraping & API Limits
 The default web search tool in this framework utilizes Playwright to scrape DuckDuckGo's legacy HTML portal. This is provided for **educational and research purposes only**. Actively bypassing bot protections or aggressively scraping search engines may violate their Terms of Service. If you intend to use this framework for heavy, production-grade autonomous research, you have to replace the `search_web` tool with an official API like Serper.dev, Tavily, or the Google Custom Search API to ensure stability and compliance. The author assumes no liability for IP bans or ToS violations incurred by using this code.

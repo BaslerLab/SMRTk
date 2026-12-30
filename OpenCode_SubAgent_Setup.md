@@ -46,7 +46,14 @@ OpenCode (TUI / CLI Primary Agent or @smrtk mention)
 
 ## Step 1: Create the `smrtk-agent` Wrapper Script
 
-Create `~/.local/bin/smrtk-agent` and make it executable (`chmod +x`). This script handles LiteLLM proxy startup, session ID persistence, headless SMRTk execution, and output synchronization:
+**Quick Install (Recommended):** Symlink the portable wrapper included in this repository directly into `~/.local/bin/`:
+
+```bash
+mkdir -p "$HOME/.local/bin"
+ln -sf "$(pwd)/bin/smrtk-agent" "$HOME/.local/bin/smrtk-agent"
+```
+
+Or create a custom copy at `~/.local/bin/smrtk-agent` and make it executable (`chmod +x`). This script handles LiteLLM proxy startup, session ID persistence, headless SMRTk execution, and output synchronization:
 
 ```bash
 mkdir -p "$HOME/.local/bin"

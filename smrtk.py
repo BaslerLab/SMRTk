@@ -20,6 +20,7 @@ import tempfile
 import threading
 import uuid
 import urllib.parse
+import socket
 
 _SKILLS_STATE_LOCK = threading.Lock()
 import ipaddress
@@ -1050,6 +1051,51 @@ def _container_to_host_path(cpath: str, required_prefix: str = "/app/workspace/s
         return ""
 
 
+def _preflight_check_container_runtime(brain_base_url: str) -> None:
+    """Fast pre-flight check for Podman, sandbox-image, and local LiteLLM proxy."""
+    if shutil.which("podman") is None:
+        sys.stderr.write(
+            f"{COLOR_RED}[PRE-FLIGHT ERROR] Podman is not installed or not on PATH. "
+            f"Run 'sudo ./setup_wsl2.sh' or install podman first.{COLOR_RESET}\n"
+        )
+        sys.exit(1)
+
+    try:
+        res = subprocess.run(
+            ["podman", "image", "exists", "sandbox-image"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except Exception as exc:
+        sys.stderr.write(
+            f"{COLOR_RED}[PRE-FLIGHT ERROR] Failed to check Podman image 'sandbox-image': {exc}. "
+            f"Run './setup_wsl2.sh --check' for diagnostics.{COLOR_RESET}\n"
+        )
+        sys.exit(1)
+
+    if res.returncode != 0:
+        sys.stderr.write(
+            f"{COLOR_RED}[PRE-FLIGHT ERROR] Podman image 'sandbox-image' not found. "
+            f"Build it with './setup_wsl2.sh --build-image' or 'podman build -t sandbox-image .'.{COLOR_RESET}\n"
+        )
+        sys.exit(1)
+
+    if brain_base_url and config.VERBOSITY_MODE != "silent":
+        try:
+            parsed = urllib.parse.urlparse(brain_base_url)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            if host in ("localhost", "127.0.0.1") and port == 4000:
+                with socket.create_connection((host, port), timeout=1.5):
+                    pass
+        except OSError:
+            sys.stderr.write(
+                f"{COLOR_YELLOW}[PRE-FLIGHT WARNING] Local LiteLLM proxy at {brain_base_url} is not reachable on port 4000. "
+                f"Start it from ~/litellm_proxy or run './setup_wsl2.sh --check'.{COLOR_RESET}\n"
+            )
+
+
 def _reconcile_stale_bg_jobs_on_host(state_dir: str) -> None:
     """Marks any leftover 'running' entries in bg_jobs.json as failed before booting a fresh sandbox container."""
     def _mut(data):
@@ -1518,6 +1564,8 @@ async def run_chat():
     MAX_CONTAINER_CRASH_RESTARTS = 3
     user_interrupted = False
     fatal_api_failure = False
+
+    _preflight_check_container_runtime(brain_profile.get("base_url", ""))
 
     # THE SELF-HEALING CONNECTION LOOP
     while not quit_app:
